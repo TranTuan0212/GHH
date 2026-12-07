@@ -1,4 +1,4 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import {
   Brain,
   Crosshair,
@@ -24,7 +24,8 @@ import {
   AiDetectedCard,
   AiRoundItem,
   AiCapturePayload,
-  AiCaptureMeta
+  AiCaptureMeta,
+  AiFilmstripFrame
 } from '../types';
 
 interface CardVisionPanelProps {
@@ -39,12 +40,14 @@ interface CardVisionPanelProps {
   onToggleSniper: () => void;
   activeSnapshotFrames: string[];
   activeTimestamps: number[];
+  activeFilmstrip?: AiFilmstripFrame[];
   activeCaptureMeta?: AiCaptureMeta | null;
   activeResult: AiDetectResponse | null;
   roundItems: AiRoundItem[];
   selectedRoundItemId: string | null;
   onSelectRoundItem: (item: AiRoundItem) => void;
   onCorrectCard: (itemId: string, newRank: string, newSuit: 'S' | 'C' | 'D' | 'H') => void;
+  onRedetectFrame?: (frameSrc: string, itemId?: string) => void;
   onRemoveRoundItem: (itemId: string) => void;
   onUndoLastCard: () => void;
   onAddHiddenCard: () => void;
@@ -91,12 +94,14 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
   onToggleSniper,
   activeSnapshotFrames,
   activeTimestamps,
+  activeFilmstrip = [],
   activeCaptureMeta,
   activeResult,
   roundItems,
   selectedRoundItemId,
   onSelectRoundItem,
   onCorrectCard,
+  onRedetectFrame,
   onRemoveRoundItem,
   onUndoLastCard,
   onAddHiddenCard,
@@ -108,17 +113,31 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
   roomName
 }) => {
   const [selectedFrameIdx, setSelectedFrameIdx] = useState<number | null>(null);
+  const [selectedFilmstripIdx, setSelectedFilmstripIdx] = useState<number | null>(null);
   const [isEditingCard, setIsEditingCard] = useState<boolean>(false);
   const [editSuit, setEditSuit] = useState<'S' | 'C' | 'D' | 'H'>('H');
   const [copiedCmd, setCopiedCmd] = useState<boolean>(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    setSelectedFrameIdx(null);
+    setSelectedFilmstripIdx(null);
+    setIsEditingCard(false);
+  }, [selectedRoundItemId]);
 
   const effectiveFrameIdx =
     selectedFrameIdx !== null && selectedFrameIdx < activeSnapshotFrames.length
       ? selectedFrameIdx
       : (activeResult?.bestFrameIndex ?? (activeSnapshotFrames.length === 3 ? 1 : 0));
 
-  const currentImgSrc = activeSnapshotFrames[effectiveFrameIdx] || activeSnapshotFrames[0] || null;
+  const viewingFilmstripFrame =
+    selectedFilmstripIdx !== null && selectedFilmstripIdx < activeFilmstrip.length
+      ? activeFilmstrip[selectedFilmstripIdx]
+      : null;
+
+  const currentImgSrc = viewingFilmstripFrame
+    ? viewingFilmstripFrame.src
+    : (activeSnapshotFrames[effectiveFrameIdx] || activeSnapshotFrames[0] || null);
   const maxSharpness = activeCaptureMeta?.sharpnessScores && activeCaptureMeta.sharpnessScores.length > 0
     ? Math.max(...activeCaptureMeta.sharpnessScores)
     : null;
@@ -130,6 +149,9 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
     roundItems.find((r) => r.id === selectedRoundItemId) ||
     roundItems[roundItems.length - 1] ||
     null;
+  const selectedSlotNumber = selectedRoundItem
+    ? roundItems.findIndex((r) => r.id === selectedRoundItem.id) + 1
+    : 0;
 
   const handleUploadFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -341,6 +363,11 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
                     Quét {activeCaptureMeta.scannedFrames}F ➔ Top {activeSnapshotFrames.length} nét
                   </span>
                 )}
+                {typeof activeCaptureMeta?.reactionOffsetMs === 'number' && activeCaptureMeta.reactionOffsetMs > 0 && (
+                  <span className="px-1.5 py-0.5 rounded-md bg-violet-950/90 backdrop-blur text-[10px] font-mono font-bold text-violet-300 border border-violet-500/40">
+                    ⚡ Bù -{activeCaptureMeta.reactionOffsetMs}ms
+                  </span>
+                )}
                 {isLowFocusSharpness && (
                   <span className="px-1.5 py-0.5 rounded-md bg-amber-950/90 backdrop-blur text-[10px] font-bold text-amber-300 border border-amber-500/50">
                     ⚠️ Mờ lấy nét camera
@@ -354,28 +381,52 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
                 </div>
               )}
 
-              {/* Bottom Overlay Tag for Primary Card */}
-              {primaryCard && !aiLoading && (
-                <div className="absolute bottom-2 left-2 right-2 flex items-center justify-between gap-2 pointer-events-none">
-                  <div className="px-2.5 py-1 rounded-lg bg-black/85 backdrop-blur border border-emerald-400/50 flex items-center gap-2 shadow-xl">
-                    <span
-                      className={`text-sm font-black font-mono ${
-                        primaryCard.suitColor === 'red' ? 'text-rose-400' : 'text-white'
-                      }`}
-                    >
-                      {primaryCard.displayShort}
-                    </span>
-                    <span className="text-[11px] font-bold text-emerald-300">
-                      {Math.round(primaryCard.confidence * 100)}%
-                    </span>
-                    <span className="text-[10px] px-1.5 py-0.2 rounded bg-emerald-500/20 text-emerald-200 font-mono">
-                      {primaryCard.votes}/{primaryCard.totalModels} AI
-                    </span>
+              {/* Bottom Overlay: Primary Card + Nút Đọc Lại Khung Này */}
+              {!aiLoading && (
+                <div className="absolute bottom-2 left-2 right-2 flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 pointer-events-none">
+                    {primaryCard && !viewingFilmstripFrame && (
+                      <div className="px-2.5 py-1 rounded-lg bg-black/85 backdrop-blur border border-emerald-400/50 flex items-center gap-2 shadow-xl">
+                        <span
+                          className={`text-sm font-black font-mono ${
+                            primaryCard.suitColor === 'red' ? 'text-rose-400' : 'text-white'
+                          }`}
+                        >
+                          {primaryCard.displayShort}
+                        </span>
+                        <span className="text-[11px] font-bold text-emerald-300">
+                          {Math.round(primaryCard.confidence * 100)}%
+                        </span>
+                        <span className="text-[10px] px-1.5 py-0.2 rounded bg-emerald-500/20 text-emerald-200 font-mono">
+                          {primaryCard.votes}/{primaryCard.totalModels} AI
+                        </span>
+                      </div>
+                    )}
+                    {viewingFilmstripFrame && (
+                      <span className="px-2 py-1 rounded-lg bg-cyan-950/90 border border-cyan-400/50 text-cyan-200 text-[10px] font-mono font-bold shadow">
+                        Đang soi mốc {viewingFilmstripFrame.tsMs === 0 ? 'T=0ms' : `T${viewingFilmstripFrame.tsMs > 0 ? '+' : ''}${viewingFilmstripFrame.tsMs}ms`} (Nét {Math.round(viewingFilmstripFrame.sharpness)})
+                      </span>
+                    )}
+                    {detectedCards.length > 1 && !viewingFilmstripFrame && (
+                      <span className="px-2 py-1 rounded-lg bg-indigo-600/90 text-white text-[10px] font-bold shadow">
+                        +{detectedCards.length - 1} lá khác
+                      </span>
+                    )}
                   </div>
-                  {detectedCards.length > 1 && (
-                    <span className="px-2 py-1 rounded-lg bg-indigo-600/90 text-white text-[10px] font-bold shadow">
-                      +{detectedCards.length - 1} lá khác
-                    </span>
+
+                  {onRedetectFrame && currentImgSrc && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onRedetectFrame(currentImgSrc, selectedRoundItem?.id);
+                        setSelectedFilmstripIdx(null);
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-indigo-600/95 hover:bg-indigo-500 text-white border border-indigo-300/60 text-[10px] font-black flex items-center gap-1 shadow-xl transition-all active:scale-95"
+                      title="Gửi riêng khung ảnh đang hiển thị này cho 3 AI nhận diện lại vào đúng ô hiện tại"
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                      <span>Đọc khung này</span>
+                    </button>
                   )}
                 </div>
               )}
@@ -390,7 +441,7 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
               </div>
               <div className="text-[11px] text-slate-400 leading-relaxed space-y-1">
                 <div>1. Bật <strong className="text-emerald-300">🎯 ROI Bám Chuột</strong> bên video</div>
-                <div>2. Di chuột đuổi theo lá bài (lăn chuột chỉnh cỡ ô)</div>
+                <div>2. Chỉnh cỡ ô <strong className="text-cyan-300">Rộng / Dài</strong> bằng thanh trượt bên video (có thể ghim cố định)</div>
                 <div>3. <strong className="text-amber-300">Click chuột trái</strong> hoặc bấm phím <kbd className="px-1.5 py-0.5 rounded bg-slate-800 border border-white/20 text-white font-mono text-[10px]">C</kbd> để chụp &amp; đọc ngay!</div>
               </div>
               <button
@@ -426,44 +477,67 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
           </div>
         )}
 
-        {/* 2. Primary Instant Card Result + Quick Actions */}
+        {/* 2. Primary Instant Card Result + Quick Actions (hỗ trợ cả ô Trống chưa nhận diện ra để điền 1 chạm) */}
         <div className="rounded-xl bg-slate-900/85 border border-white/10 p-2.5 space-y-2">
-          {primaryCard ? (
+          {selectedRoundItem?.status === 'scanning' ? (
+            <div className="flex items-center justify-between text-xs text-cyan-300 py-1 font-bold">
+              <span className="flex items-center gap-2">
+                <span className="w-3.5 h-3.5 rounded-full border-2 border-cyan-400/30 border-t-cyan-400 animate-spin" />
+                Đang đọc lá #{selectedSlotNumber}...
+              </span>
+              <span className="text-[10px] text-slate-400 font-mono">Đã lưu ảnh vào ô #{selectedSlotNumber}</span>
+            </div>
+          ) : (primaryCard || (selectedRoundItem && (selectedRoundItem.status === 'manual' || selectedRoundItem.status === 'detected'))) ? (
             <>
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2.5 min-w-0">
                   {/* Poker Card Tile */}
                   <div
                     className={`w-12 h-14 rounded-xl flex flex-col items-center justify-center font-black shadow-lg border-2 flex-shrink-0 bg-white ${
-                      primaryCard.suitColor === 'red'
+                      (primaryCard?.suitColor || selectedRoundItem?.suitColor) === 'red'
                         ? 'text-rose-600 border-rose-300'
                         : 'text-slate-900 border-slate-300'
                     }`}
                   >
-                    <span className="text-lg leading-none">{primaryCard.rank}</span>
-                    <span className="text-base leading-none mt-0.5">{primaryCard.suitSymbol}</span>
+                    <span className="text-lg leading-none">
+                      {primaryCard?.rank || selectedRoundItem?.displayShort.slice(0, -1)}
+                    </span>
+                    <span className="text-base leading-none mt-0.5">
+                      {primaryCard?.suitSymbol || selectedRoundItem?.displayShort.slice(-1)}
+                    </span>
                   </div>
 
                   <div className="min-w-0">
                     <div className="flex items-center gap-1.5 flex-wrap">
+                      {selectedSlotNumber > 0 && (
+                        <span className="px-1.5 py-0.5 rounded bg-indigo-500/25 text-indigo-200 font-mono text-[10px] font-black">
+                          #{selectedSlotNumber}
+                        </span>
+                      )}
                       <span className="text-base font-black text-white tracking-tight">
-                        {primaryCard.vietnameseName.toUpperCase()}
+                        {(primaryCard?.vietnameseName || selectedRoundItem?.vietnameseName || '').toUpperCase()}
                       </span>
-                      <span
-                        className={`px-1.5 py-0.5 rounded-md text-[10px] font-black font-mono ${
-                          primaryCard.votes >= 3
-                            ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
-                            : primaryCard.votes === 2
-                              ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
-                              : 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
-                        }`}
-                      >
-                        {primaryCard.votes >= 3 ? '🟢' : '🟡'} {primaryCard.votes}/{primaryCard.totalModels} AI • {Math.round(primaryCard.confidence * 100)}%
-                      </span>
+                      {primaryCard ? (
+                        <span
+                          className={`px-1.5 py-0.5 rounded-md text-[10px] font-black font-mono ${
+                            primaryCard.votes >= 3
+                              ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                              : primaryCard.votes === 2
+                                ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                                : 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
+                          }`}
+                        >
+                          {primaryCard.votes >= 3 ? '🟢' : '🟡'} {primaryCard.votes}/{primaryCard.totalModels} AI • {Math.round(primaryCard.confidence * 100)}%
+                        </span>
+                      ) : (
+                        <span className="px-1.5 py-0.5 rounded-md text-[10px] font-black bg-amber-500/20 text-amber-300 border border-amber-500/40">
+                          ✏️ Đã chọn tay
+                        </span>
+                      )}
                     </div>
                     <div className="text-[11px] text-slate-400 flex items-center gap-2 mt-0.5 flex-wrap">
-                      <span>Số gửi App: <strong className="text-amber-300 font-mono">{primaryCard.remoteCardValue}</strong></span>
-                      {primaryCard.totalFrames > 1 && (
+                      <span>Số gửi App: <strong className="text-amber-300 font-mono">{primaryCard?.remoteCardValue || selectedRoundItem?.remoteCardValue}</strong></span>
+                      {primaryCard && primaryCard.totalFrames > 1 && (
                         <span>• {primaryCard.frameVotes}/{primaryCard.totalFrames} frames</span>
                       )}
                       {selectedRoundItem?.sentToApp && (
@@ -481,7 +555,7 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
                     <button
                       type="button"
                       onClick={() => {
-                        setEditSuit(primaryCard.suit);
+                        if (primaryCard) setEditSuit(primaryCard.suit);
                         setIsEditingCard((v) => !v);
                       }}
                       className={`px-2 py-1.5 rounded-lg text-[11px] font-bold flex items-center gap-1 border transition-all ${
@@ -500,7 +574,7 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
                       type="button"
                       onClick={onUndoLastCard}
                       className="px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-red-600/25 text-slate-300 hover:text-red-300 border border-white/10 text-[11px] font-bold flex items-center gap-1 transition-all"
-                      title="Xóa lá vừa bắt (cũng gửi lệnh Undo về App)"
+                      title="Xóa lá cuối cùng (cũng gửi lệnh Undo về App)"
                     >
                       <RotateCcw className="w-3.5 h-3.5" />
                       <span>Bỏ</span>
@@ -536,7 +610,7 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
                 <div className="pt-2 border-t border-amber-500/30 space-y-2 animate-fadeIn">
                   <div className="flex items-center justify-between">
                     <span className="text-[10px] font-bold text-amber-300 uppercase">
-                      Chọn lại lá đúng cho #{roundItems.findIndex((r) => r.id === selectedRoundItem.id) + 1}:
+                      Chọn lại lá đúng cho #{selectedSlotNumber}:
                     </span>
                     <div className="flex items-center gap-1">
                       {SUITS.map((s) => (
@@ -580,81 +654,151 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
                 </div>
               )}
             </>
+          ) : selectedRoundItem?.status === 'unrecognized' ? (
+            /* Ô TRỐNG — AI KHÔNG ĐỌC ĐƯỢC: vẫn giữ đúng vị trí #N + ảnh + bảng chọn số 1 chạm ngay tại chỗ! */
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="px-2 py-0.5 rounded-md bg-amber-500/20 border border-amber-400/50 text-amber-300 font-mono text-xs font-black">
+                    #{selectedSlotNumber} • TRỐNG
+                  </span>
+                  <span className="text-xs font-semibold text-amber-200">
+                    AI chưa đọc rõ lá này — soi khung bên dưới hoặc bấm chọn nhanh:
+                  </span>
+                </div>
+                <div className="flex items-center gap-1 flex-shrink-0">
+                  {SUITS.map((s) => (
+                    <button
+                      key={s.suit}
+                      type="button"
+                      onClick={() => setEditSuit(s.suit)}
+                      className={`px-1.5 py-0.5 rounded text-xs font-black border ${
+                        editSuit === s.suit
+                          ? 'bg-amber-500 text-slate-950 border-amber-300'
+                          : 'bg-slate-800 border-white/10 ' + (s.color === 'red' ? 'text-rose-400' : 'text-white')
+                      }`}
+                    >
+                      {s.symbol}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="grid grid-cols-7 gap-1">
+                {RANKS.map((rk) => (
+                  <button
+                    key={rk.rank}
+                    type="button"
+                    onClick={() => onCorrectCard(selectedRoundItem.id, rk.rank, editSuit)}
+                    className="py-1 rounded-lg bg-slate-800 hover:bg-emerald-600 text-white font-mono font-bold text-xs border border-amber-500/25 transition-all"
+                    title={`Điền ${rk.rank} vào ô #${selectedSlotNumber}`}
+                  >
+                    {rk.rank}
+                  </button>
+                ))}
+              </div>
+            </div>
           ) : (
             <div className="flex items-center justify-between text-xs text-slate-400 py-1">
-              <span>
-                {activeResult
-                  ? '⚠️ Không thấy rõ lá bài trong ô ROI vừa chụp — thử nhích chuột hoặc bật ±1 Frame.'
-                  : 'Chưa có ảnh chụp nào. Click vào lá bài trên video để AI đọc.'}
-              </span>
+              <span>Chưa có ảnh chụp nào. Click vào lá bài trên video để AI đọc.</span>
             </div>
           )}
         </div>
 
-        {/* 3. Top-3 Peak Sharpness Frames Strip */}
-        {activeSnapshotFrames.length > 1 && (
+        {/* 3. Dải Khung Thời Gian (6 mốc từ -250ms..+50ms hoặc Top 3 AI) — Click soi & bấm "Đọc khung này" */}
+        {(activeFilmstrip.length > 1 || activeSnapshotFrames.length > 1) && (
           <div className="rounded-xl bg-slate-900/75 border border-white/10 p-2 space-y-1.5">
             <div className="flex items-center justify-between text-[10px] font-bold text-slate-400">
               <span className="flex items-center gap-1">
                 <Layers className="w-3 h-3 text-cyan-400" />
-                {activeCaptureMeta?.scannedFrames && activeCaptureMeta.scannedFrames > activeSnapshotFrames.length
-                  ? `TOP ${activeSnapshotFrames.length} ĐỈNH NÉT (QUÉT ${activeCaptureMeta.scannedFrames} FRAME)`
-                  : `SO KHỚP ${activeSnapshotFrames.length} FRAME 120FPS`}
+                {activeFilmstrip.length > 1
+                  ? `DẢI ${activeFilmstrip.length} MỐC THỜI GIAN (BÙ TRỄ ${activeCaptureMeta?.reactionOffsetMs ? `-${activeCaptureMeta.reactionOffsetMs}ms` : '0ms'})`
+                  : `TOP ${activeSnapshotFrames.length} ĐỈNH NÉT`}
               </span>
-              <span className="text-cyan-300 font-mono">Click khung để soi kỹ</span>
+              <span className="text-cyan-300 font-mono">Click khung nét ➔ Đọc khung này</span>
             </div>
-            <div className="grid grid-cols-3 gap-1.5">
-              {activeSnapshotFrames.map((src, idx) => {
-                const fr = activeResult?.frameResults?.[idx];
-                const isBest = idx === activeResult?.bestFrameIndex;
-                const isViewing = idx === effectiveFrameIdx;
-                const ts = activeTimestamps[idx] ?? 0;
-                const tsLabel = ts === 0 ? 'T=0ms' : `T${ts > 0 ? '+' : ''}${ts}ms`;
-                const sharpVal = activeCaptureMeta?.sharpnessScores?.[idx];
-                return (
-                  <button
-                    key={idx}
-                    type="button"
-                    onClick={() => setSelectedFrameIdx(idx)}
-                    className={`relative rounded-lg overflow-hidden border text-left transition-all ${
-                      isViewing
-                        ? 'border-emerald-400 ring-1 ring-emerald-400/60'
-                        : 'border-white/10 hover:border-white/30'
-                    }`}
-                  >
-                    <img src={src} alt={tsLabel} className="w-full h-14 object-cover bg-black" />
-                    <div className="absolute top-0.5 left-0.5 px-1 py-0.2 rounded bg-black/80 text-[9px] font-mono text-white">
-                      {isBest ? `★ ${tsLabel}` : tsLabel}
-                    </div>
-                    {typeof sharpVal === 'number' && (
-                      <div className="absolute top-0.5 right-0.5 px-1 py-0.2 rounded bg-black/80 text-[9px] font-mono text-cyan-300">
-                        Nét {Math.round(sharpVal)}
+            {activeFilmstrip.length > 1 ? (
+              <div className="grid grid-cols-3 sm:grid-cols-6 gap-1">
+                {activeFilmstrip.map((f, idx) => {
+                  const isViewing = selectedFilmstripIdx === idx;
+                  const tsLabel = f.tsMs === 0 ? '0ms' : `${f.tsMs > 0 ? '+' : ''}${f.tsMs}ms`;
+                  return (
+                    <button
+                      key={idx}
+                      type="button"
+                      onClick={() => setSelectedFilmstripIdx(idx)}
+                      className={`relative rounded-lg overflow-hidden border text-left transition-all ${
+                        isViewing
+                          ? 'border-cyan-400 ring-1 ring-cyan-400/70'
+                          : 'border-white/10 hover:border-white/30'
+                      }`}
+                      title={`Mốc ${tsLabel} • Độ nét ${Math.round(f.sharpness)} — Bấm để phóng to & đọc lại khung này`}
+                    >
+                      <img src={f.src} alt={tsLabel} className="w-full h-12 object-cover bg-black" />
+                      <div className="px-1 py-0.5 bg-slate-950/95 flex items-center justify-between text-[9px] font-mono">
+                        <span className="text-slate-300">{tsLabel}</span>
+                        <span className="text-cyan-300 font-bold">{Math.round(f.sharpness)}</span>
                       </div>
-                    )}
-                    <div className="px-1.5 py-0.5 bg-slate-950/95 flex items-center justify-between text-[10px] font-mono">
-                      <span className="font-bold text-emerald-300 truncate">
-                        {fr?.cards?.[0]?.displayShort || '—'}
-                      </span>
-                      <span className="text-slate-400">
-                        {fr?.topConfidence ? `${Math.round(fr.topConfidence * 100)}%` : '--'}
-                      </span>
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="grid grid-cols-3 gap-1.5">
+                {activeSnapshotFrames.map((src, idx) => {
+                  const fr = activeResult?.frameResults?.[idx];
+                  const isBest = idx === activeResult?.bestFrameIndex;
+                  const isViewing = selectedFilmstripIdx === null && idx === effectiveFrameIdx;
+                  const ts = activeTimestamps[idx] ?? 0;
+                  const tsLabel = ts === 0 ? 'T=0ms' : `T${ts > 0 ? '+' : ''}${ts}ms`;
+                  const sharpVal = activeCaptureMeta?.sharpnessScores?.[idx];
+                  return (
+                    <button
+                      key={idx}
+                      type="button"
+                      onClick={() => {
+                        setSelectedFilmstripIdx(null);
+                        setSelectedFrameIdx(idx);
+                      }}
+                      className={`relative rounded-lg overflow-hidden border text-left transition-all ${
+                        isViewing
+                          ? 'border-emerald-400 ring-1 ring-emerald-400/60'
+                          : 'border-white/10 hover:border-white/30'
+                      }`}
+                    >
+                      <img src={src} alt={tsLabel} className="w-full h-14 object-cover bg-black" />
+                      <div className="absolute top-0.5 left-0.5 px-1 py-0.2 rounded bg-black/80 text-[9px] font-mono text-white">
+                        {isBest ? `★ ${tsLabel}` : tsLabel}
+                      </div>
+                      {typeof sharpVal === 'number' && (
+                        <div className="absolute top-0.5 right-0.5 px-1 py-0.2 rounded bg-black/80 text-[9px] font-mono text-cyan-300">
+                          Nét {Math.round(sharpVal)}
+                        </div>
+                      )}
+                      <div className="px-1.5 py-0.5 bg-slate-950/95 flex items-center justify-between text-[10px] font-mono">
+                        <span className="font-bold text-emerald-300 truncate">
+                          {fr?.cards?.[0]?.displayShort || '—'}
+                        </span>
+                        <span className="text-slate-400">
+                          {fr?.topConfidence ? `${Math.round(fr.topConfidence * 100)}%` : '--'}
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
         )}
 
-        {/* 4. Accumulated Round Cards Strip */}
+        {/* 4. Danh Sách ĐẦY ĐỦ 100% Ảnh Đã Chụp Theo Thứ Tự (#1, #2, #3... — Kể cả ô Trống chưa đọc ra!) */}
         <div className="rounded-xl bg-slate-900/90 border border-indigo-500/30 p-2.5 space-y-2 mt-auto">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5">
               <span className="text-[11px] font-black text-indigo-300 uppercase tracking-wide">
-                Bài Đã Bắt Trong Ván
+                Ảnh Đã Chụp Theo Thứ Tự
               </span>
               <span className="px-1.5 py-0.2 rounded-full bg-indigo-500/20 text-indigo-200 font-mono text-[10px] font-bold">
-                {roundItems.length} lá
+                {roundItems.length} ảnh
               </span>
             </div>
 
@@ -671,53 +815,93 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
             </label>
           </div>
 
-          {/* Horizontal Sequence Chips */}
-          <div className="flex items-center gap-1.5 flex-wrap min-h-[38px] p-1.5 rounded-lg bg-slate-950/80 border border-white/5">
+          {/* Lưới Thẻ Ảnh Theo Đúng Thứ Tự #1, #2, #3... (kèm ảnh thumbnail cho từng lá, ô chưa đọc ra để trống viền vàng!) */}
+          <div className="grid grid-cols-4 sm:grid-cols-5 gap-1.5 max-h-44 overflow-y-auto p-1.5 rounded-lg bg-slate-950/80 border border-white/5">
             {roundItems.map((item, idx) => {
               const isSelected = item.id === selectedRoundItem?.id;
+              const thumbSrc = item.snapshotFrames[item.bestFrameIndex] || item.snapshotFrames[0] || null;
+              const isEmpty = item.status === 'unrecognized';
+              const isScan = item.status === 'scanning';
               return (
                 <div
                   key={item.id}
                   onClick={() => {
                     setSelectedFrameIdx(null);
+                    setSelectedFilmstripIdx(null);
+                    setIsEditingCard(false);
                     onSelectRoundItem(item);
                   }}
-                  className={`group inline-flex items-center gap-1 pl-1.5 pr-1 py-1 rounded-lg border text-xs font-mono font-black cursor-pointer transition-all ${
+                  className={`relative rounded-lg overflow-hidden border cursor-pointer transition-all flex flex-col ${
                     isSelected
-                      ? 'bg-indigo-600/30 border-indigo-400 ring-1 ring-indigo-400/50 text-white'
-                      : 'bg-slate-900 hover:bg-slate-800 border-white/15 text-slate-200'
+                      ? 'border-indigo-400 ring-2 ring-indigo-400/60 bg-indigo-950/40'
+                      : isEmpty
+                        ? 'border-amber-500/60 border-dashed bg-amber-950/20 hover:border-amber-400'
+                        : isScan
+                          ? 'border-cyan-400/60 bg-cyan-950/20 animate-pulse'
+                          : 'border-white/15 bg-slate-900 hover:border-white/35'
                   }`}
-                  title={`Lá #${idx + 1}: ${item.vietnameseName} (${Math.round(item.confidence * 100)}%) — Bấm để xem lại ảnh chụp`}
+                  title={`#${idx + 1}: ${isEmpty ? 'Trống (AI chưa đọc ra — bấm để soi hoặc chọn số)' : item.vietnameseName}`}
                 >
-                  <span className="text-[9px] text-slate-400 font-normal">#{idx + 1}</span>
-                  <span
-                    className={
-                      item.suitColor === 'red'
-                        ? 'text-rose-400'
-                        : item.suitColor === 'hidden'
-                          ? 'text-amber-300'
-                          : 'text-white'
-                    }
-                  >
-                    {item.displayShort}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onRemoveRoundItem(item.id);
-                    }}
-                    className="p-0.5 rounded hover:bg-red-500/30 text-slate-500 hover:text-red-300 transition-colors"
-                    title="Xóa lá này"
-                  >
-                    <X className="w-2.5 h-2.5" />
-                  </button>
+                  {/* Thumbnail ảnh vừa chụp */}
+                  <div className="relative w-full h-12 bg-black flex items-center justify-center overflow-hidden">
+                    {thumbSrc ? (
+                      <img src={thumbSrc} alt={`#${idx + 1}`} className="w-full h-full object-cover" />
+                    ) : (
+                      <span className="text-lg font-black text-amber-300">
+                        {item.status === 'hidden' ? '?' : '—'}
+                      </span>
+                    )}
+                    <span className="absolute top-0.5 left-0.5 px-1 rounded bg-black/80 text-[9px] font-mono font-bold text-slate-200">
+                      #{idx + 1}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onRemoveRoundItem(item.id);
+                      }}
+                      className="absolute top-0.5 right-0.5 w-4 h-4 rounded bg-black/75 hover:bg-red-600 text-slate-300 hover:text-white flex items-center justify-center transition-colors"
+                      title="Xóa ảnh này"
+                    >
+                      <X className="w-2.5 h-2.5" />
+                    </button>
+                  </div>
+
+                  {/* Nhãn kết quả hoặc ô Trống */}
+                  <div className={`px-1 py-0.5 text-center font-mono text-[11px] font-black truncate ${
+                    isEmpty
+                      ? 'bg-amber-500/20 text-amber-300'
+                      : isScan
+                        ? 'bg-cyan-500/20 text-cyan-300'
+                        : 'bg-slate-950/95'
+                  }`}>
+                    {isScan ? (
+                      <span className="text-[9px]">⏳ Đọc...</span>
+                    ) : isEmpty ? (
+                      <span className="text-[10px]">Trống</span>
+                    ) : (
+                      <span
+                        className={
+                          item.suitColor === 'red'
+                            ? 'text-rose-400'
+                            : item.suitColor === 'hidden'
+                              ? 'text-amber-300'
+                              : 'text-white'
+                        }
+                      >
+                        {item.displayShort}
+                      </span>
+                    )}
+                  </div>
                 </div>
               );
             })}
-            <span className="px-2 py-1 rounded-lg border border-dashed border-emerald-500/40 text-emerald-400/80 text-[10px] font-mono">
-              🎯 Chờ lá #{roundItems.length + 1}
-            </span>
+
+            {/* Ô chờ lá tiếp theo */}
+            <div className="rounded-lg border border-dashed border-emerald-500/35 bg-emerald-950/10 flex flex-col items-center justify-center min-h-[68px] text-emerald-400/70 text-[10px] font-mono p-1 text-center">
+              <span>🎯</span>
+              <span>#{roundItems.length + 1}</span>
+            </div>
           </div>
 
           {/* Bottom Action Controls */}

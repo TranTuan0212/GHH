@@ -10,6 +10,7 @@ import {
   AiDetectedCard,
   AiCapturePayload,
   AiCaptureMeta,
+  AiFilmstripFrame,
   AiRoundItem
 } from './types';
 import { Navbar } from './components/Navbar';
@@ -108,6 +109,7 @@ export const App: React.FC = () => {
 
   const [activeSnapshotFrames, setActiveSnapshotFrames] = useState<string[]>([]);
   const [activeTimestamps, setActiveTimestamps] = useState<number[]>([]);
+  const [activeFilmstrip, setActiveFilmstrip] = useState<AiFilmstripFrame[]>([]);
   const [activeCaptureMeta, setActiveCaptureMeta] = useState<AiCaptureMeta | null>(null);
   const [activeAiResult, setActiveAiResult] = useState<AiDetectResponse | null>(null);
   const [roundItems, setRoundItems] = useState<AiRoundItem[]>([]);
@@ -117,6 +119,7 @@ export const App: React.FC = () => {
   const clearAllAiSnapshots = useCallback(() => {
     setActiveSnapshotFrames([]);
     setActiveTimestamps([]);
+    setActiveFilmstrip([]);
     setActiveCaptureMeta(null);
     setActiveAiResult(null);
     setAiError(null);
@@ -202,6 +205,7 @@ export const App: React.FC = () => {
     const targetRoom = currentRoomIdRef.current || user?.id || '';
     socket.emit('live_remote_card', { action: 'CLEAR', roomId: targetRoom, source: 'WEB' });
     items.forEach((it) => {
+      if (!it.remoteCardValue || it.status === 'scanning' || it.status === 'unrecognized') return;
       socket.emit('live_remote_card', {
         cardValue: it.remoteCardValue,
         action: 'ADD',
@@ -225,11 +229,65 @@ export const App: React.FC = () => {
       cropHeight: payload.cropHeight,
       scannedFrames: payload.scannedFrames,
       sharpnessScores: payload.sharpnessScores,
-      burstRadius: payload.burstRadius
+      burstRadius: payload.burstRadius,
+      reactionOffsetMs: payload.reactionOffsetMs
     };
+    const itemId = `ai-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const placeholderItem: AiRoundItem = {
+      id: itemId,
+      status: 'scanning',
+      code: '',
+      displayShort: '…',
+      vietnameseName: 'Đang nhận diện...',
+      suitColor: 'empty',
+      remoteCardValue: '',
+      confidence: 0,
+      votes: 0,
+      totalModels: aiStatus?.loadedModels?.length || 3,
+      sentToApp: false,
+      capturedAt: payload.capturedAt,
+      snapshotFrames: payload.frames,
+      filmstrip: payload.filmstrip,
+      bestFrameIndex: payload.frames.length === 3 ? 1 : 0,
+      timestamps: payload.timestamps,
+      captureMeta
+    };
+
+    // Tạo ngay 1 ô đánh số theo đúng thứ tự bấm chụp (kể cả khi AI chưa đọc xong hoặc đọc không ra vẫn giữ ảnh + ô Trống)
+    // Thu gọn RAM cho các lá đã nhận diện trước đó: chỉ giữ duy nhất 1 ảnh thumbnail nét nhất (giữ dải filmstrip cho tối đa 5 ô Trống gần nhất để user soi cứu)
+    setRoundItems((prev) => {
+      let keptUnrecognizedFilmstrips = 0;
+      const compacted = [...prev]
+        .reverse()
+        .map((old) => {
+          const keepFilmstrip =
+            (old.status === 'unrecognized' || old.status === 'scanning') && keptUnrecognizedFilmstrips < 5;
+          if (keepFilmstrip) keptUnrecognizedFilmstrips++;
+          const bIdx = Math.max(0, Math.min(old.bestFrameIndex, Math.max(0, old.snapshotFrames.length - 1)));
+          const bestImg = old.snapshotFrames[bIdx];
+          const bestTs = old.timestamps[bIdx] ?? 0;
+          const bestSharp = old.captureMeta?.sharpnessScores?.[bIdx];
+          return {
+            ...old,
+            snapshotFrames: old.snapshotFrames.length > 1 && bestImg ? [bestImg] : old.snapshotFrames,
+            timestamps: old.snapshotFrames.length > 1 ? [bestTs] : old.timestamps,
+            bestFrameIndex: old.snapshotFrames.length > 1 ? 0 : old.bestFrameIndex,
+            filmstrip: keepFilmstrip ? old.filmstrip : undefined,
+            captureMeta:
+              old.snapshotFrames.length > 1 && old.captureMeta
+                ? { ...old.captureMeta, sharpnessScores: typeof bestSharp === 'number' ? [bestSharp] : undefined }
+                : old.captureMeta
+          };
+        })
+        .reverse();
+      return [...compacted, placeholderItem];
+    });
+    setSelectedRoundItemId(itemId);
     setActiveSnapshotFrames(payload.frames);
     setActiveTimestamps(payload.timestamps);
+    setActiveFilmstrip(payload.filmstrip || []);
     setActiveCaptureMeta(captureMeta);
+    setActiveAiResult(null);
     setAiError(null);
     setAiLoading(true);
 
@@ -259,6 +317,19 @@ export const App: React.FC = () => {
       if (!res.ok || !data.ok) {
         setAiError(data.error || 'Không thể nhận diện lá bài lúc này.');
         setActiveAiResult(null);
+        setRoundItems((prev) =>
+          prev.map((it) =>
+            it.id === itemId
+              ? {
+                  ...it,
+                  status: 'unrecognized',
+                  displayShort: '—',
+                  vietnameseName: 'Trống (Lỗi AI)',
+                  suitColor: 'empty'
+                }
+              : it
+          )
+        );
         fetchAiStatus(false);
         return;
       }
@@ -276,64 +347,200 @@ export const App: React.FC = () => {
             source: 'WEB'
           });
         }
-        const newItem: AiRoundItem = {
-          id: `ai-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          code: primary.code,
-          displayShort: primary.displayShort,
-          vietnameseName: primary.vietnameseName,
-          suitColor: primary.suitColor,
-          remoteCardValue: primary.remoteCardValue,
-          confidence: primary.confidence,
-          votes: primary.votes,
-          totalModels: primary.totalModels,
-          sentToApp: shouldSend,
-          capturedAt: payload.capturedAt,
-          snapshotFrames: payload.frames,
-          bestFrameIndex: data.bestFrameIndex,
-          timestamps: payload.timestamps,
-          captureMeta,
-          result: data
-        };
-        // Thu gọn bộ nhớ ảnh của các lá cũ trong ván: chỉ giữ duy nhất 1 ảnh bestFrame để không phình RAM
-        setRoundItems((prev) => {
-          const compacted = prev.map((old) => {
-            if (old.snapshotFrames.length <= 1) return old;
-            const bIdx = Math.max(0, Math.min(old.bestFrameIndex, old.snapshotFrames.length - 1));
-            const bestImg = old.snapshotFrames[bIdx];
-            const bestTs = old.timestamps[bIdx] ?? 0;
-            const bestSharp = old.captureMeta?.sharpnessScores?.[bIdx];
-            return {
-              ...old,
-              snapshotFrames: bestImg ? [bestImg] : [],
-              timestamps: [bestTs],
-              bestFrameIndex: 0,
-              captureMeta: old.captureMeta
-                ? { ...old.captureMeta, sharpnessScores: typeof bestSharp === 'number' ? [bestSharp] : undefined }
-                : undefined
-            };
-          });
-          return [...compacted, newItem];
-        });
-        setSelectedRoundItemId(newItem.id);
+        setRoundItems((prev) =>
+          prev.map((it) =>
+            it.id === itemId
+              ? {
+                  ...it,
+                  status: 'detected',
+                  code: primary.code,
+                  displayShort: primary.displayShort,
+                  vietnameseName: primary.vietnameseName,
+                  suitColor: primary.suitColor,
+                  remoteCardValue: primary.remoteCardValue,
+                  confidence: primary.confidence,
+                  votes: primary.votes,
+                  totalModels: primary.totalModels,
+                  sentToApp: shouldSend,
+                  bestFrameIndex: data.bestFrameIndex,
+                  result: data
+                }
+              : it
+          )
+        );
+      } else {
+        // Không nhận diện được -> GIỮ NGUYÊN vị trí theo đúng thứ tự + ảnh chụp + gắn trạng thái Trống để user xem/điền tay hoặc chọn khung khác đọc lại
+        setRoundItems((prev) =>
+          prev.map((it) =>
+            it.id === itemId
+              ? {
+                  ...it,
+                  status: 'unrecognized',
+                  code: '',
+                  displayShort: '—',
+                  vietnameseName: 'Trống (Chưa rõ)',
+                  suitColor: 'empty',
+                  remoteCardValue: '',
+                  confidence: 0,
+                  votes: 0,
+                  totalModels: data.modelsUsed?.length || it.totalModels,
+                  sentToApp: false,
+                  bestFrameIndex: data.bestFrameIndex ?? it.bestFrameIndex,
+                  result: data
+                }
+              : it
+          )
+        );
       }
       fetchAiStatus(false);
     } catch (err: any) {
       setAiError(err?.message || 'Lỗi kết nối AI tới Server.');
+      setRoundItems((prev) =>
+        prev.map((it) =>
+          it.id === itemId
+            ? {
+                ...it,
+                status: 'unrecognized',
+                displayShort: '—',
+                vietnameseName: 'Trống (Lỗi mạng)',
+                suitColor: 'empty'
+              }
+            : it
+        )
+      );
     } finally {
       setAiLoading(false);
     }
-  }, [token, aiLabToken, splitLayout, aiQuality, autoSendToApp, socket, user?.id, fetchAiStatus, handleLockAiLab]);
+  }, [token, aiLabToken, splitLayout, aiQuality, aiStatus?.loadedModels?.length, autoSendToApp, socket, user?.id, fetchAiStatus, handleLockAiLab]);
+
+  // Gửi riêng 1 khung ảnh từ dải 6 khung thời gian cho 3 AI đọc lại và cập nhật đúng vị trí #N hiện tại
+  const handleRedetectFrame = useCallback(async (frameSrc: string, targetItemId?: string) => {
+    if (!token || !aiLabToken || !frameSrc) return;
+    const activeId = targetItemId || selectedRoundItemId;
+    setAiError(null);
+    setAiLoading(true);
+    setActiveSnapshotFrames([frameSrc]);
+    setActiveTimestamps([0]);
+    if (activeId) {
+      setRoundItems((prev) =>
+        prev.map((it) =>
+          it.id === activeId
+            ? { ...it, status: 'scanning', vietnameseName: 'Đang đọc khung này...' }
+            : it
+        )
+      );
+    }
+
+    try {
+      const res = await fetch('/api/ai/detect-cards', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          'X-AI-Lab-Token': aiLabToken
+        },
+        body: JSON.stringify({
+          frames: [frameSrc],
+          timestamps: [0],
+          mode: 'sniper',
+          quality: aiQuality,
+          autoRotate: true
+        })
+      });
+
+      if (res.status === 403) {
+        handleLockAiLab();
+        return;
+      }
+
+      const data: AiDetectResponse = await res.json();
+      if (!res.ok || !data.ok) {
+        setAiError(data.error || 'Không thể nhận diện khung ảnh này.');
+        setActiveAiResult(null);
+        if (activeId) {
+          setRoundItems((prev) =>
+            prev.map((it) =>
+              it.id === activeId
+                ? { ...it, status: 'unrecognized', displayShort: '—', vietnameseName: 'Trống (Chưa rõ)', suitColor: 'empty' }
+                : it
+            )
+          );
+        }
+        return;
+      }
+
+      setActiveAiResult(data);
+      const primary = data.primaryCard;
+      if (activeId) {
+        setRoundItems((prev) => {
+          const updated = prev.map((it) => {
+            if (it.id !== activeId) return it;
+            if (primary) {
+              return {
+                ...it,
+                status: 'detected' as const,
+                code: primary.code,
+                displayShort: primary.displayShort,
+                vietnameseName: primary.vietnameseName,
+                suitColor: primary.suitColor,
+                remoteCardValue: primary.remoteCardValue,
+                confidence: primary.confidence,
+                votes: primary.votes,
+                totalModels: primary.totalModels,
+                sentToApp: autoSendToApp ? true : it.sentToApp,
+                snapshotFrames: [frameSrc],
+                bestFrameIndex: 0,
+                timestamps: [0],
+                result: data
+              };
+            }
+            return {
+              ...it,
+              status: 'unrecognized' as const,
+              code: '',
+              displayShort: '—',
+              vietnameseName: 'Trống (Chưa rõ)',
+              suitColor: 'empty' as const,
+              remoteCardValue: '',
+              confidence: 0,
+              votes: 0,
+              sentToApp: false,
+              snapshotFrames: [frameSrc],
+              bestFrameIndex: 0,
+              timestamps: [0],
+              result: data
+            };
+          });
+          if (primary && autoSendToApp) {
+            emitSyncRoundToApp(updated);
+          }
+          return updated;
+        });
+      }
+    } catch (err: any) {
+      setAiError(err?.message || 'Lỗi kết nối AI khi đọc lại khung.');
+      if (activeId) {
+        setRoundItems((prev) =>
+          prev.map((it) =>
+            it.id === activeId
+              ? { ...it, status: 'unrecognized', displayShort: '—', vietnameseName: 'Trống (Lỗi mạng)', suitColor: 'empty' }
+              : it
+          )
+        );
+      }
+    } finally {
+      setAiLoading(false);
+    }
+  }, [token, aiLabToken, selectedRoundItemId, aiQuality, autoSendToApp, emitSyncRoundToApp, handleLockAiLab]);
 
   const handleSelectRoundItem = useCallback((item: AiRoundItem) => {
     setSelectedRoundItemId(item.id);
-    if (item.snapshotFrames.length > 0) {
-      setActiveSnapshotFrames(item.snapshotFrames);
-      setActiveTimestamps(item.timestamps);
-      setActiveCaptureMeta(item.captureMeta || null);
-    }
-    if (item.result) {
-      setActiveAiResult(item.result);
-    }
+    setActiveSnapshotFrames(item.snapshotFrames);
+    setActiveTimestamps(item.timestamps);
+    setActiveFilmstrip(item.filmstrip || []);
+    setActiveCaptureMeta(item.captureMeta || null);
+    setActiveAiResult(item.result || null);
+    setAiError(null);
   }, []);
 
   const handleCorrectCard = useCallback((itemId: string, newRank: string, newSuit: 'S' | 'C' | 'D' | 'H') => {
@@ -362,11 +569,12 @@ export const App: React.FC = () => {
                     remoteCardValue,
                     confidence: 1.0
                   }
-                : it.result.primaryCard
+                : null
             }
           : undefined;
         return {
           ...it,
+          status: 'manual' as const,
           code,
           displayShort,
           vietnameseName,
@@ -381,7 +589,7 @@ export const App: React.FC = () => {
         emitSyncRoundToApp(updated);
       }
       const edited = updated.find((u) => u.id === itemId);
-      if (edited?.result) setActiveAiResult(edited.result);
+      setActiveAiResult(edited?.result || null);
       return updated;
     });
   }, [autoSendToApp, emitSyncRoundToApp]);
@@ -392,21 +600,49 @@ export const App: React.FC = () => {
       if (autoSendToApp) {
         emitSyncRoundToApp(next);
       }
+      if (selectedRoundItemId === itemId) {
+        const fallback = next[next.length - 1] || null;
+        setSelectedRoundItemId(fallback ? fallback.id : null);
+        if (!fallback) {
+          setActiveSnapshotFrames([]);
+          setActiveTimestamps([]);
+          setActiveFilmstrip([]);
+          setActiveCaptureMeta(null);
+          setActiveAiResult(null);
+        }
+      }
       return next;
     });
-  }, [autoSendToApp, emitSyncRoundToApp]);
+  }, [autoSendToApp, emitSyncRoundToApp, selectedRoundItemId]);
 
   const handleUndoLastCard = useCallback(() => {
     setRoundItems((prev) => {
       if (prev.length === 0) return prev;
+      const removed = prev[prev.length - 1];
       const next = prev.slice(0, -1);
-      if (autoSendToApp && socket) {
-        const targetRoom = currentRoomIdRef.current || user?.id || '';
-        socket.emit('live_remote_card', { action: 'DELETE', roomId: targetRoom, source: 'WEB' });
+      if (autoSendToApp && removed.remoteCardValue && removed.status !== 'scanning' && removed.status !== 'unrecognized') {
+        emitSyncRoundToApp(next);
+      }
+      if (selectedRoundItemId === removed.id) {
+        const fallback = next[next.length - 1] || null;
+        setSelectedRoundItemId(fallback ? fallback.id : null);
+        if (fallback) {
+          setActiveSnapshotFrames(fallback.snapshotFrames);
+          setActiveTimestamps(fallback.timestamps);
+          setActiveFilmstrip(fallback.filmstrip || []);
+          setActiveCaptureMeta(fallback.captureMeta || null);
+          setActiveAiResult(fallback.result || null);
+        } else {
+          setActiveSnapshotFrames([]);
+          setActiveTimestamps([]);
+          setActiveFilmstrip([]);
+          setActiveCaptureMeta(null);
+          setActiveAiResult(null);
+        }
       }
       return next;
     });
-  }, [autoSendToApp, socket, user?.id]);
+  }, [autoSendToApp, emitSyncRoundToApp, selectedRoundItemId]);
 
   const handleAddHiddenCard = useCallback(() => {
     const shouldSend = autoSendToApp && !!socket;
@@ -421,6 +657,7 @@ export const App: React.FC = () => {
     }
     const hiddenItem: AiRoundItem = {
       id: `ai-hid-${Date.now()}`,
+      status: 'hidden',
       code: 'HIDDEN',
       displayShort: '?',
       vietnameseName: 'Bài Ẩn (0)',
@@ -452,6 +689,7 @@ export const App: React.FC = () => {
     }
     const newItem: AiRoundItem = {
       id: `ai-extra-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      status: 'detected',
       code: card.code,
       displayShort: card.displayShort,
       vietnameseName: card.vietnameseName,
@@ -462,9 +700,9 @@ export const App: React.FC = () => {
       totalModels: card.totalModels,
       sentToApp: shouldSend,
       capturedAt: Date.now(),
-      snapshotFrames: activeSnapshotFrames,
-      bestFrameIndex: activeAiResult?.bestFrameIndex ?? 0,
-      timestamps: activeTimestamps,
+      snapshotFrames: activeSnapshotFrames.length > 0 ? [activeSnapshotFrames[activeAiResult?.bestFrameIndex ?? 0] || activeSnapshotFrames[0]] : [],
+      bestFrameIndex: 0,
+      timestamps: [activeTimestamps[activeAiResult?.bestFrameIndex ?? 0] ?? 0],
       result: activeAiResult || undefined
     };
     setRoundItems((prev) => [...prev, newItem]);
@@ -473,7 +711,12 @@ export const App: React.FC = () => {
 
   const handleResendAllToApp = useCallback(() => {
     emitSyncRoundToApp(roundItems);
-    setRoundItems((prev) => prev.map((it) => ({ ...it, sentToApp: true })));
+    setRoundItems((prev) =>
+      prev.map((it) => ({
+        ...it,
+        sentToApp: Boolean(it.remoteCardValue && it.status !== 'scanning' && it.status !== 'unrecognized')
+      }))
+    );
   }, [emitSyncRoundToApp, roundItems]);
 
   const handleClearRound = useCallback(() => {
@@ -923,12 +1166,14 @@ export const App: React.FC = () => {
                     onToggleSniper={() => setSniperEnabled((v) => !v)}
                     activeSnapshotFrames={activeSnapshotFrames}
                     activeTimestamps={activeTimestamps}
+                    activeFilmstrip={activeFilmstrip}
                     activeCaptureMeta={activeCaptureMeta}
                     activeResult={activeAiResult}
                     roundItems={roundItems}
                     selectedRoundItemId={selectedRoundItemId}
                     onSelectRoundItem={handleSelectRoundItem}
                     onCorrectCard={handleCorrectCard}
+                    onRedetectFrame={handleRedetectFrame}
                     onRemoveRoundItem={handleRemoveRoundItem}
                     onUndoLastCard={handleUndoLastCard}
                     onAddHiddenCard={handleAddHiddenCard}

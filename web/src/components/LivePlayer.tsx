@@ -33,9 +33,10 @@ import {
   RefreshCw,
   Calculator,
   Crosshair,
-  Layers
+  Layers,
+  Pin
 } from 'lucide-react';
-import { StreamSession, AiCapturePayload } from '../types';
+import { StreamSession, AiCapturePayload, AiFilmstripFrame } from '../types';
 import { LiveFloatingKeypad } from './LiveFloatingKeypad';
 
 export interface TextOverlay {
@@ -249,21 +250,73 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
     isFlippedRef.current = isFlipped;
   }, [isFlipped]);
 
-  // 🎯 Cursor-Following Sniper ROI & 120fps AI Capture State
+  // 🎯 Cursor-Following Sniper ROI (tùy chỉnh độc lập Rộng x Dài/Cao bằng thanh trượt + Ghim ROI + Bù phản xạ mắt-tay)
   const [sniperCursor, setSniperCursor] = useState<{ x: number; y: number } | null>(null);
   const sniperCursorRef = useRef<{ x: number; y: number } | null>(null);
-  const [sniperBoxSize, setSniperBoxSize] = useState<number>(() => {
+  const [roiResizePreview, setRoiResizePreview] = useState<boolean>(false);
+  const roiResizePreviewTimerRef = useRef<any>(null);
+  const triggerRoiResizePreview = useCallback(() => {
+    setRoiResizePreview(true);
+    if (roiResizePreviewTimerRef.current) clearTimeout(roiResizePreviewTimerRef.current);
+    roiResizePreviewTimerRef.current = setTimeout(() => setRoiResizePreview(false), 1600);
+  }, []);
+  useEffect(() => () => {
+    if (roiResizePreviewTimerRef.current) clearTimeout(roiResizePreviewTimerRef.current);
+  }, []);
+
+  const [sniperBoxWidth, setSniperBoxWidthState] = useState<number>(() => {
     try {
-      const saved = parseInt(localStorage.getItem('ai_sniper_box_size') || '240', 10);
-      return Number.isFinite(saved) ? Math.max(120, Math.min(440, saved)) : 240;
+      const saved = parseInt(localStorage.getItem('ai_sniper_box_w') || localStorage.getItem('ai_sniper_box_size') || '240', 10);
+      return Number.isFinite(saved) ? Math.max(100, Math.min(520, saved)) : 240;
     } catch {
       return 240;
     }
   });
-  const sniperBoxSizeRef = useRef<number>(sniperBoxSize);
-  sniperBoxSizeRef.current = sniperBoxSize;
+  const sniperBoxWidthRef = useRef<number>(sniperBoxWidth);
+  sniperBoxWidthRef.current = sniperBoxWidth;
+  const setSniperBoxWidth = useCallback((w: number) => {
+    const clamped = Math.max(100, Math.min(520, Math.round(w)));
+    setSniperBoxWidthState(clamped);
+    triggerRoiResizePreview();
+    try { localStorage.setItem('ai_sniper_box_w', String(clamped)); } catch {}
+  }, [triggerRoiResizePreview]);
 
-  // Burst radius: 5 = lấy chuẩn A-5..A..A+5 (11 frame lọc Top 3 đỉnh nét nhất!), 10 = A±10, 0 = 1 frame
+  const [sniperBoxHeight, setSniperBoxHeightState] = useState<number>(() => {
+    try {
+      const saved = parseInt(localStorage.getItem('ai_sniper_box_h') || localStorage.getItem('ai_sniper_box_size') || '240', 10);
+      return Number.isFinite(saved) ? Math.max(100, Math.min(520, saved)) : 240;
+    } catch {
+      return 240;
+    }
+  });
+  const sniperBoxHeightRef = useRef<number>(sniperBoxHeight);
+  sniperBoxHeightRef.current = sniperBoxHeight;
+  const setSniperBoxHeight = useCallback((h: number) => {
+    const clamped = Math.max(100, Math.min(520, Math.round(h)));
+    setSniperBoxHeightState(clamped);
+    triggerRoiResizePreview();
+    try { localStorage.setItem('ai_sniper_box_h', String(clamped)); } catch {}
+  }, [triggerRoiResizePreview]);
+
+  const [isRoiPinned, setIsRoiPinned] = useState<boolean>(false);
+  const isRoiPinnedRef = useRef<boolean>(isRoiPinned);
+  isRoiPinnedRef.current = isRoiPinned;
+  const [pinnedRoiPos, setPinnedRoiPos] = useState<{ x: number; y: number } | null>(null);
+  const pinnedRoiPosRef = useRef<{ x: number; y: number } | null>(null);
+  pinnedRoiPosRef.current = pinnedRoiPos;
+
+  // Bù độ trễ phản xạ mắt -> tay click (mặc định -180ms wall-clock, chỉnh nhanh 0 / -150 / -180 / -220 / -300ms)
+  const [reactionOffsetMs, setReactionOffsetMs] = useState<number>(() => {
+    try {
+      const saved = parseInt(localStorage.getItem('ai_reaction_offset_ms') || '180', 10);
+      if ([0, 150, 180, 220, 300].includes(saved)) return saved;
+    } catch {}
+    return 180;
+  });
+  const reactionOffsetMsRef = useRef<number>(reactionOffsetMs);
+  reactionOffsetMsRef.current = reactionOffsetMs;
+
+  // Burst radius: 5 = lấy chuẩn A_bù±5F (11F), 10 = A_bù±10F (21F), 0 = 1 frame
   const [aiBurstRadius, setAiBurstRadius] = useState<0 | 5 | 10>(() => {
     try {
       const saved = parseInt(localStorage.getItem('ai_burst_radius') || '5', 10);
@@ -278,12 +331,14 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
   const [freezeOverlayUrl, setFreezeOverlayUrl] = useState<string | null>(null);
   const suppressSeekUiRef = useRef<boolean>(false);
 
-  // Vòng đệm trượt ngầm (Zero-Seek Ring Buffer tối đa 12 ImageBitmap gần nhất khi đang xem Slow-Mo)
+  // Vòng đệm trượt ngầm 500-700ms (tối đa 24 ImageBitmap kèm wallTime + tọa độ chuột tại đúng frame đó!)
   interface RollingFrameEntry {
     bitmap: ImageBitmap;
     mediaTime: number;
+    wallTime: number;
     vw: number;
     vh: number;
+    cursor: { x: number; y: number } | null;
   }
   const rollingFramesRef = useRef<RollingFrameEntry[]>([]);
   const clearRollingBuffer = useCallback(() => {
@@ -296,38 +351,49 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
     }
   }, []);
 
-  // Tự động thu thập ngầm các frame đang phát mượt trong Slow-Mo để khi click A có sẵn A-5..A-1 trong 0ms mà KHÔNG phải tua ngược video!
+  // Tự động lưu ngầm ~24 frame gần nhất (cả Slow-Mo lẫn Live) để bù độ trễ phản xạ mắt-tay (-180ms) KHÔNG cần tua ngược video!
   useEffect(() => {
-    if (isLive || !sniperEnabled || !onAiCapture || aiBurstRadius === 0) {
+    if (!sniperEnabled || !onAiCapture || (aiBurstRadius === 0 && reactionOffsetMs === 0)) {
       clearRollingBuffer();
       return;
     }
-    const vid = replayVideoRef.current;
+    const vid = isLive && hasLiveFrame ? liveVideoRef.current : replayVideoRef.current;
     if (!vid || typeof createImageBitmap !== 'function') return;
 
     let cancelled = false;
     let rvfcId: number | null = null;
     let rafId: number | null = null;
     let lastMediaTime = -1;
+    let lastWallCapture = 0;
     let bitmapBusy = false;
-    const maxKeep = Math.max(8, aiBurstRadius + 2);
+    const maxKeep = 24;
 
     const captureIntoRing = (mediaTime: number) => {
       if (cancelled || bitmapBusy || suppressSeekUiRef.current) return;
       if (vid.paused || vid.videoWidth === 0 || vid.videoHeight === 0) return;
-      if (Math.abs(mediaTime - lastMediaTime) < 0.002) return;
+      const nowWall = performance.now();
+      // Giới hạn tối thiểu ~20ms/mẫu để 24 frame phủ rộng trọn ~500-650ms quá khứ mà không tốn GPU
+      if (nowWall - lastWallCapture < 20) return;
+      if (!isLive && Math.abs(mediaTime - lastMediaTime) < 0.002) return;
       lastMediaTime = mediaTime;
+      lastWallCapture = nowWall;
       bitmapBusy = true;
       const vw = vid.videoWidth;
       const vh = vid.videoHeight;
+      const curPos = isRoiPinnedRef.current
+        ? (pinnedRoiPosRef.current ? { ...pinnedRoiPosRef.current } : null)
+        : (sniperCursorRef.current ? { ...sniperCursorRef.current } : null);
       createImageBitmap(vid)
         .then((bmp) => {
           if (cancelled) {
             try { bmp.close(); } catch {}
             return;
           }
-          rollingFramesRef.current.push({ bitmap: bmp, mediaTime, vw, vh });
-          while (rollingFramesRef.current.length > maxKeep) {
+          rollingFramesRef.current.push({ bitmap: bmp, mediaTime, wallTime: nowWall, vw, vh, cursor: curPos });
+          while (
+            rollingFramesRef.current.length > maxKeep ||
+            (rollingFramesRef.current.length > 6 && nowWall - rollingFramesRef.current[0].wallTime > 850)
+          ) {
             const old = rollingFramesRef.current.shift();
             if (old) {
               try { old.bitmap.close(); } catch {}
@@ -365,7 +431,7 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
       if (rafId !== null) cancelAnimationFrame(rafId);
       clearRollingBuffer();
     };
-  }, [isLive, sniperEnabled, onAiCapture, aiBurstRadius, clearRollingBuffer]);
+  }, [isLive, hasLiveFrame, sniperEnabled, onAiCapture, aiBurstRadius, reactionOffsetMs, clearRollingBuffer]);
 
   const [aiAutoRotate, setAiAutoRotate] = useState<boolean>(() => {
     try {
@@ -378,7 +444,7 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
   const aiAutoRotateRef = useRef<boolean>(aiAutoRotate);
   aiAutoRotateRef.current = aiAutoRotate;
 
-  const [sniperFlash, setSniperFlash] = useState<{ x: number; y: number; size: number } | null>(null);
+  const [sniperFlash, setSniperFlash] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
   const sniperEnabledRef = useRef<boolean>(sniperEnabled);
   sniperEnabledRef.current = sniperEnabled;
   const onAiCaptureRef = useRef(onAiCapture);
@@ -394,15 +460,7 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
   const isCapturingAiRef = useRef<boolean>(false);
   const lastCaptureAtRef = useRef<number>(0);
 
-  const adjustSniperSize = useCallback((delta: number) => {
-    setSniperBoxSize((prev) => {
-      const next = Math.max(120, Math.min(440, prev + delta));
-      try { localStorage.setItem('ai_sniper_box_size', String(next)); } catch {}
-      return next;
-    });
-  }, []);
-
-  // Đo nhanh độ sắc nét (Laplacian Variance) + dấu vân tay độ sáng 16x16 để loại frame trùng lặp (<0.4ms/frame)
+  // Đo độ sắc nét tập trung vào MẶT BÀI ở 60% trung tâm ROI (ưu tiên trọng số 3x trên nền giấy bài sáng để không bị áo/bàn rìa ngoài đánh lừa!)
   const measureCanvasSharpness = (canvas: HTMLCanvasElement): { score: number; hash: Float32Array } => {
     const S = 96;
     const probe = document.createElement('canvas');
@@ -410,32 +468,37 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
     probe.height = S;
     const pctx = probe.getContext('2d', { willReadFrequently: true });
     if (!pctx) return { score: 0, hash: new Float32Array(256) };
-    // Lấy 80% vùng trung tâm ROI để tránh viền nền gây nhiễu điểm nét
-    const padX = Math.round(canvas.width * 0.1);
-    const padY = Math.round(canvas.height * 0.1);
+    // Lấy vùng 60% trung tâm nơi con chuột nhắm thẳng vào lá bài
+    const padX = Math.round(canvas.width * 0.20);
+    const padY = Math.round(canvas.height * 0.20);
     const srcW = Math.max(8, canvas.width - padX * 2);
     const srcH = Math.max(8, canvas.height - padY * 2);
     pctx.drawImage(canvas, padX, padY, srcW, srcH, 0, 0, S, S);
     const img = pctx.getImageData(0, 0, S, S).data;
     const gray = new Float32Array(S * S);
+    const cardMask = new Uint8Array(S * S);
     for (let i = 0, p = 0; i < S * S; i++, p += 4) {
-      gray[i] = 0.299 * img[p] + 0.587 * img[p + 1] + 0.114 * img[p + 2];
+      const r = img[p], g = img[p + 1], b = img[p + 2];
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+      gray[i] = lum;
+      // Điểm sáng mặt giấy lá bài (hoặc họa tiết đỏ/đen nằm sát mặt bài sáng)
+      const chroma = Math.max(r, g, b) - Math.min(r, g, b);
+      if (lum >= 120 && chroma <= 75) cardMask[i] = 1;
     }
-    let sum = 0;
-    let sumSq = 0;
-    let count = 0;
+    let wSum = 0;
+    let wLapSq = 0;
     for (let y = 1; y < S - 1; y++) {
       const row = y * S;
       for (let x = 1; x < S - 1; x++) {
         const idx = row + x;
         const lap = -4 * gray[idx] + gray[idx - 1] + gray[idx + 1] + gray[idx - S] + gray[idx + S];
-        sum += lap;
-        sumSq += lap * lap;
-        count++;
+        const nearCard = cardMask[idx] || cardMask[idx - 1] || cardMask[idx + 1] || cardMask[idx - S] || cardMask[idx + S];
+        const w = nearCard ? 3.0 : 0.4;
+        wLapSq += lap * lap * w;
+        wSum += w;
       }
     }
-    const mean = count > 0 ? sum / count : 0;
-    const variance = count > 0 ? Math.max(0, sumSq / count - mean * mean) : 0;
+    const weightedEnergy = wSum > 0 ? wLapSq / wSum : 0;
 
     // 16x16 luma fingerprint để nhận biết 2 frame có giống hệt nhau không
     const hash = new Float32Array(256);
@@ -446,7 +509,7 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
         hash[hy * 16 + hx] = gray[gy + Math.floor((hx + 0.5) * step)];
       }
     }
-    return { score: Number(variance.toFixed(1)), hash };
+    return { score: Number(weightedEnergy.toFixed(1)), hash };
   };
 
   const hashDiffMean = (a: Float32Array, b: Float32Array): number => {
@@ -593,9 +656,10 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
         normX = Math.max(0.02, Math.min(0.98, (cx - offsetX) / Math.max(1, actualRenderW)));
         normY = Math.max(0.02, Math.min(0.98, (cy - offsetY) / Math.max(1, actualRenderH)));
 
-        const boxPx = sniperBoxSizeRef.current;
-        natBoxW = Math.max(140, Math.min(dispW, Math.round((boxPx / Math.max(1, actualRenderW)) * dispW)));
-        natBoxH = Math.max(140, Math.min(dispH, Math.round((boxPx / Math.max(1, actualRenderH)) * dispH)));
+        const boxW = sniperBoxWidthRef.current;
+        const boxH = sniperBoxHeightRef.current;
+        natBoxW = Math.max(120, Math.min(dispW, Math.round((boxW / Math.max(1, actualRenderW)) * dispW)));
+        natBoxH = Math.max(120, Math.min(dispH, Math.round((boxH / Math.max(1, actualRenderH)) * dispH)));
       }
 
       const centerPxX = normX * dispW;
@@ -686,12 +750,14 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
       const radius = mode === 'sniper' ? aiBurstRadiusRef.current : 0;
       if (radius > 0) setIsScanningBurst(true);
 
-      const cursorPos = explicitCursor !== undefined ? explicitCursor : sniperCursorRef.current;
+      const cursorPos = isRoiPinnedRef.current
+        ? (pinnedRoiPosRef.current || sniperCursorRef.current)
+        : (explicitCursor !== undefined ? explicitCursor : sniperCursorRef.current);
       const containerRect = videoContainerRef.current?.getBoundingClientRect();
       if (mode === 'sniper') {
         const fx = cursorPos ? cursorPos.x : (containerRect ? containerRect.width / 2 : 200);
         const fy = cursorPos ? cursorPos.y : (containerRect ? containerRect.height / 2 : 150);
-        setSniperFlash({ x: fx, y: fy, size: sniperBoxSizeRef.current });
+        setSniperFlash({ x: fx, y: fy, w: sniperBoxWidthRef.current, h: sniperBoxHeightRef.current });
         window.setTimeout(() => setSniperFlash(null), 260);
       }
 
@@ -707,55 +773,76 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
 
       try {
         const sourceTimeSec = activeVid.currentTime || 0;
+        const clickWall = performance.now();
+        const reactMs = mode === 'sniper' ? reactionOffsetMsRef.current : 0;
         const candidates: ScannedCandidate[] = [];
 
-        if (radius === 0) {
+        if (radius === 0 && reactMs === 0) {
           const cap = captureFrameCanvasFromSource(activeVid, activeVid.videoWidth, activeVid.videoHeight, mode, cursorPos);
           if (cap) {
             const m = measureCanvasSharpness(cap.canvas);
             candidates.push({ canvas: cap.canvas, offsetIdx: 0, tsMs: 0, sharpness: m.score, hash: m.hash, cropW: cap.cropW, cropH: cap.cropH });
           }
-        } else if (!isLiveRef.current && activeVid === replayVideoRef.current && !activeVid.paused) {
-          // ✅ ZERO-SEEK khi Slow-Mo đang PHÁT: KHÔNG BAO GIỜ chạm activeVid.currentTime (tuyệt đối không bị tua lại!)
-          // 1. Lấy ngay A-5..A-1 (0ms) từ vòng đệm trượt Rolling Ring Buffer!
-          const pastList = rollingFramesRef.current.slice(-radius);
-          for (let i = 0; i < pastList.length; i++) {
-            const entry = pastList[i];
-            const offsetIdx = i - pastList.length; // -5..-1
-            const cap = captureFrameCanvasFromSource(entry.bitmap, entry.vw, entry.vh, mode, cursorPos);
-            if (cap) {
-              const m = measureCanvasSharpness(cap.canvas);
-              const tsMs = Math.round((entry.mediaTime - sourceTimeSec) * 1000);
-              candidates.push({
-                canvas: cap.canvas,
-                offsetIdx,
-                tsMs: tsMs < 0 ? tsMs : offsetIdx * Math.round(1000 / stepFpsRef.current),
-                sharpness: m.score,
-                hash: m.hash,
-                cropW: cap.cropW,
-                cropH: cap.cropH
-              });
+        } else if (!activeVid.paused) {
+          // ✅ ZERO-SEEK khi video đang PHÁT (cả Slow-Mo lẫn Live): KHÔNG chạm activeVid.currentTime!
+          // Bù phản xạ mắt-tay (-180ms wall-clock) ngay trong vòng đệm 24 frame + cắt đúng tọa độ chuột từng frame!
+          const ring = rollingFramesRef.current;
+          if (ring.length > 0) {
+            const targetWall = clickWall - reactMs;
+            // Tìm frame gần mốc mắt nhìn nhất (targetWall = clickWall - 180ms)
+            let anchorIdx = ring.length - 1;
+            let bestDist = Infinity;
+            for (let i = 0; i < ring.length; i++) {
+              const d = Math.abs(ring[i].wallTime - targetWall);
+              if (d < bestDist) {
+                bestDist = d;
+                anchorIdx = i;
+              }
+            }
+            const winBack = Math.max(radius, 6);
+            const startIdx = Math.max(0, anchorIdx - winBack);
+            for (let i = startIdx; i < ring.length; i++) {
+              const entry = ring[i];
+              // Dùng đúng tọa độ chuột lúc frame đó hiển thị (hoặc tọa độ ghim nếu đang Ghim ROI)
+              const frameCursor = isRoiPinnedRef.current
+                ? cursorPos
+                : (entry.cursor || cursorPos);
+              const cap = captureFrameCanvasFromSource(entry.bitmap, entry.vw, entry.vh, mode, frameCursor);
+              if (cap) {
+                const m = measureCanvasSharpness(cap.canvas);
+                const tsMs = Math.round(entry.wallTime - clickWall); // âm, vd -220ms, -180ms, -60ms
+                candidates.push({
+                  canvas: cap.canvas,
+                  offsetIdx: i - ring.length,
+                  tsMs: tsMs < 0 ? tsMs : -1,
+                  sharpness: m.score,
+                  hash: m.hash,
+                  cropW: cap.cropW,
+                  cropH: cap.cropH
+                });
+              }
             }
           }
 
-          // 2. Lấy ngay đúng điểm bấm A (offset = 0)
+          // Luôn kèm frame ngay lúc click (T = 0ms)
           const c0 = captureFrameCanvasFromSource(activeVid, activeVid.videoWidth, activeVid.videoHeight, mode, cursorPos);
           if (c0) {
             const m0 = measureCanvasSharpness(c0.canvas);
             candidates.push({ canvas: c0.canvas, offsetIdx: 0, tsMs: 0, sharpness: m0.score, hash: m0.hash, cropW: c0.cropW, cropH: c0.cropH });
           }
 
-          // 3. Đón xuôi tự nhiên A+1..A+5 theo đà phát (KHÔNG seek! Giới hạn tổng thời gian đón 320ms)
+          // Đón xuôi tự nhiên thêm vài frame kế tiếp (tối đa 220ms để cực nhạy, không làm chậm tay bấm liên tiếp!)
+          const forwardCount = radius >= 10 ? 6 : (radius > 0 ? 4 : 0);
           const forwardStart = Date.now();
-          const maxForwardMs = radius >= 10 ? 420 : 320;
-          for (let k = 1; k <= radius; k++) {
-            if (Date.now() - forwardStart > maxForwardMs || activeVid.paused || isLiveRef.current) break;
-            await waitNextPlayedVideoFrame(activeVid, 85);
-            if (activeVid.videoWidth === 0 || isLiveRef.current) break;
-            const cap = captureFrameCanvasFromSource(activeVid, activeVid.videoWidth, activeVid.videoHeight, mode, cursorPos);
+          for (let k = 1; k <= forwardCount; k++) {
+            if (Date.now() - forwardStart > 220 || activeVid.paused) break;
+            await waitNextPlayedVideoFrame(activeVid, 70);
+            if (activeVid.videoWidth === 0) break;
+            const liveCur = isRoiPinnedRef.current ? cursorPos : (sniperCursorRef.current || cursorPos);
+            const cap = captureFrameCanvasFromSource(activeVid, activeVid.videoWidth, activeVid.videoHeight, mode, liveCur);
             if (cap) {
               const m = measureCanvasSharpness(cap.canvas);
-              const tsMs = Math.max(1, Math.round((activeVid.currentTime - sourceTimeSec) * 1000));
+              const tsMs = Math.max(1, Math.round(performance.now() - clickWall));
               candidates.push({
                 canvas: cap.canvas,
                 offsetIdx: k,
@@ -768,7 +855,7 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
             }
           }
         } else if (!isLiveRef.current && activeVid === replayVideoRef.current && activeVid.paused) {
-          // 🧊 Video đang TẠM DỪNG tại A: Phủ lớp Freeze-Frame che video + khóa thanh tua để quét ngầm A-5..A+5 không hề bị giật hay tua lại!
+          // 🧊 Video đang TẠM DỪNG tại A: Phủ lớp Freeze-Frame che video + khóa thanh tua để quét ngầm A±5 không hề giật!
           const origTime = activeVid.currentTime;
           try {
             const freezeCanvas = document.createElement('canvas');
@@ -818,39 +905,16 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
                 });
               }
             }
-            // Trả chắc chắn về đúng mốc A (origTime) trước khi gỡ lớp đóng băng
             await waitVideoSeekPainted(activeVid, origTime, 320);
           } finally {
             setFreezeOverlayUrl(null);
             suppressSeekUiRef.current = false;
           }
-        } else {
-          // 📡 Live WebRTC: đón xuôi 6-10 frame rAF liên tiếp (KHÔNG seek) -> lọc Top 3 đỉnh nét nhất!
-          const liveCount = radius >= 10 ? 10 : 6;
-          const t0 = performance.now();
-          for (let i = 0; i < liveCount; i++) {
-            if (i > 0) {
-              await new Promise((r) => requestAnimationFrame(() => r(null)));
-            }
-            const cap = captureFrameCanvasFromSource(activeVid, activeVid.videoWidth, activeVid.videoHeight, mode, cursorPos);
-            if (cap) {
-              const m = measureCanvasSharpness(cap.canvas);
-              candidates.push({
-                canvas: cap.canvas,
-                offsetIdx: i,
-                tsMs: Math.round(performance.now() - t0),
-                sharpness: m.score,
-                hash: m.hash,
-                cropW: cap.cropW,
-                cropH: cap.cropH
-              });
-            }
-          }
         }
 
         if (candidates.length === 0) return;
 
-        // 🏆 Lọc Top 3 frame ĐỈNH NÉT NHẤT (loại frame trùng y hệt, ưu tiên giãn cách >= 2 frame để đa dạng góc!)
+        // 🏆 Lọc Top 3 frame ĐỈNH NÉT NHẤT (ưu tiên mặt bài sáng rõ, loại trùng, trải rộng thời gian!)
         const scannedCount = candidates.length;
         let selected: ScannedCandidate[];
         if (candidates.length <= 3) {
@@ -880,7 +944,39 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
           selected = picked.sort((a, b) => a.offsetIdx - b.offsetIdx);
         }
 
-        // ✨ Áp dụng khử mờ Unsharp Mask + Auto-Contrast cho Top 3 ảnh cuối cùng & xuất JPEG chất lượng cao 0.97
+        // 🎞️ Tạo dải tối đa 6 khung thời gian trải đều từ quá khứ (-250ms) -> hiện tại (+50ms) để user soi & bấm "Đọc lại khung này"
+        const chronoAll = [...candidates].sort((a, b) => a.offsetIdx - b.offsetIdx);
+        const filmstripPicks: ScannedCandidate[] = [];
+        if (chronoAll.length <= 6) {
+          filmstripPicks.push(...chronoAll);
+        } else {
+          const step = (chronoAll.length - 1) / 5;
+          for (let i = 0; i < 6; i++) {
+            const c = chronoAll[Math.round(i * step)];
+            if (c && !filmstripPicks.includes(c)) filmstripPicks.push(c);
+          }
+        }
+        const filmstrip: AiFilmstripFrame[] = filmstripPicks.map((item) => {
+          const maxF = 420;
+          const sc = Math.min(1, maxF / Math.max(item.canvas.width, item.canvas.height));
+          const fc = document.createElement('canvas');
+          fc.width = Math.max(64, Math.round(item.canvas.width * sc));
+          fc.height = Math.max(64, Math.round(item.canvas.height * sc));
+          const fctx = fc.getContext('2d');
+          if (fctx) {
+            fctx.drawImage(item.canvas, 0, 0, fc.width, fc.height);
+            if (isSharpBoostRef.current && mode === 'sniper') {
+              enhanceCanvasForDisplayAndAi(fc);
+            }
+          }
+          return {
+            src: fc.toDataURL('image/jpeg', 0.88),
+            tsMs: item.tsMs,
+            sharpness: item.sharpness
+          };
+        });
+
+        // ✨ Áp dụng khử mờ Unsharp Mask + Auto-Contrast cho Top 3 ảnh gửi AI & xuất JPEG chất lượng cao 0.97
         const doEnhance = isSharpBoostRef.current && mode === 'sniper';
         const frames: string[] = [];
         const timestamps: number[] = [];
@@ -897,9 +993,12 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
         cb({
           frames,
           timestamps,
+          filmstrip,
           mode,
           autoRotate: aiAutoRotateRef.current,
-          roiSizePx: mode === 'sniper' ? sniperBoxSizeRef.current : undefined,
+          roiWidthPx: mode === 'sniper' ? sniperBoxWidthRef.current : undefined,
+          roiHeightPx: mode === 'sniper' ? sniperBoxHeightRef.current : undefined,
+          reactionOffsetMs: reactMs,
           capturedAt: Date.now(),
           sourceTimeSec,
           sourceType: usingWebRtc ? 'WEBRTC' : 'HLS',
@@ -971,7 +1070,9 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
       return;
     }
 
-    // 🎯 Khi đang bật chế độ ROI Bám Chuột: Click vào lá bài sẽ CHỤP & NHẬN DIỆN AI NGAY (cả Live lẫn Slow-Mo 120fps)
+    // 🎯 Khi đang bật chế độ ROI:
+    // - Nếu đang GHIM ROI: Click lên video sẽ đặt lại vị trí ô ROI ghim (bấm C hoặc nút Chụp ROI để chụp)
+    // - Nếu đang BÁM CHUỘT: Click vào lá bài sẽ CHỤP & NHẬN DIỆN AI NGAY!
     if (sniperEnabledRef.current && onAiCaptureRef.current) {
       e.stopPropagation();
       const container = videoContainerRef.current;
@@ -979,6 +1080,11 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
       const rect = container.getBoundingClientRect();
       const clickX = e.clientX - rect.left;
       const clickY = e.clientY - rect.top;
+      if (isRoiPinnedRef.current) {
+        pinnedRoiPosRef.current = { x: clickX, y: clickY };
+        setPinnedRoiPos({ x: clickX, y: clickY });
+        return;
+      }
       sniperCursorRef.current = { x: clickX, y: clickY };
       setSniperCursor({ x: clickX, y: clickY });
       triggerAiCaptureRef.current('sniper', { x: clickX, y: clickY });
@@ -3565,17 +3671,14 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
           const rect = e.currentTarget.getBoundingClientRect();
           const pos = { x: e.clientX - rect.left, y: e.clientY - rect.top };
           sniperCursorRef.current = pos;
-          if (sniperEnabledRef.current) {
+          if (sniperEnabledRef.current && !isRoiPinnedRef.current) {
             setSniperCursor(pos);
           }
         }}
         onMouseLeave={() => {
-          setSniperCursor(null);
-        }}
-        onWheel={(e) => {
-          if (!sniperEnabledRef.current) return;
-          e.preventDefault();
-          adjustSniperSize(e.deltaY < 0 ? 20 : -20);
+          if (!isRoiPinnedRef.current) {
+            setSniperCursor(null);
+          }
         }}
         style={{ touchAction: 'none' }}
         className={`relative w-full bg-black flex items-center justify-center group overflow-hidden select-none ${
@@ -3585,38 +3688,52 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
         }`}
         title={
           sniperEnabled
-            ? 'ROI Bám Chuột đang BẬT: Click chuột trái (hoặc phím C) để chụp lá bài. Lăn chuột để chỉnh cỡ ô ROI.'
+            ? (isRoiPinned
+                ? 'ROI đang GHIM: Click lên video để dời vị trí ô ROI. Bấm phím C hoặc nút Chụp ROI để chụp.'
+                : 'ROI Bám Chuột đang BẬT: Click chuột trái (hoặc phím C) để chụp lá bài. Chỉnh Rộng/Dài ở thanh trượt bên dưới.')
             : 'Chạm bất kỳ đâu để lấy nét. Nhấp đúp chuột để Phóng to / Thu nhỏ toàn màn hình (F).'
         }
       >
-        {/* 🎯 KHUNG ROI BÁM THEO CON CHUỘT (Sniper Reticle) */}
-        {sniperEnabled && sniperCursor && (
+        {/* 🎯 KHUNG ROI (Bám Chuột, Đang Ghim cố định, hoặc đang kéo thanh trượt Rộng/Dài để xem trực tiếp kích thước) */}
+        {sniperEnabled && (isRoiPinned ? (pinnedRoiPos || sniperCursor) : (sniperCursor || (roiResizePreview ? { x: -1, y: -1 } : null))) && (() => {
+          const activePos = isRoiPinned ? (pinnedRoiPos || sniperCursor) : sniperCursor;
+          const useCenterFallback = !activePos;
+          return (
           <div
             className="absolute pointer-events-none z-40 -translate-x-1/2 -translate-y-1/2"
             style={{
-              left: `${sniperCursor.x}px`,
-              top: `${sniperCursor.y}px`,
-              width: `${sniperBoxSize}px`,
-              height: `${sniperBoxSize}px`
+              left: useCenterFallback ? '50%' : `${activePos!.x}px`,
+              top: useCenterFallback ? '50%' : `${activePos!.y}px`,
+              width: `${sniperBoxWidth}px`,
+              height: `${sniperBoxHeight}px`
             }}
           >
-            <div className="relative w-full h-full rounded-xl border-2 border-emerald-400/90 bg-emerald-400/[0.06] shadow-[0_0_24px_rgba(16,185,129,0.35)]">
+            <div className={`relative w-full h-full rounded-xl border-2 ${
+              isRoiPinned
+                ? 'border-amber-400/95 bg-amber-400/[0.06] shadow-[0_0_24px_rgba(245,158,11,0.35)]'
+                : 'border-emerald-400/90 bg-emerald-400/[0.06] shadow-[0_0_24px_rgba(16,185,129,0.35)]'
+            }`}>
               {/* 4 Corner L-Brackets */}
-              <span className="absolute -top-0.5 -left-0.5 w-4 h-4 border-t-[3px] border-l-[3px] border-emerald-300 rounded-tl-md" />
-              <span className="absolute -top-0.5 -right-0.5 w-4 h-4 border-t-[3px] border-r-[3px] border-emerald-300 rounded-tr-md" />
-              <span className="absolute -bottom-0.5 -left-0.5 w-4 h-4 border-b-[3px] border-l-[3px] border-emerald-300 rounded-bl-md" />
-              <span className="absolute -bottom-0.5 -right-0.5 w-4 h-4 border-b-[3px] border-r-[3px] border-emerald-300 rounded-br-md" />
+              <span className={`absolute -top-0.5 -left-0.5 w-4 h-4 border-t-[3px] border-l-[3px] rounded-tl-md ${isRoiPinned ? 'border-amber-300' : 'border-emerald-300'}`} />
+              <span className={`absolute -top-0.5 -right-0.5 w-4 h-4 border-t-[3px] border-r-[3px] rounded-tr-md ${isRoiPinned ? 'border-amber-300' : 'border-emerald-300'}`} />
+              <span className={`absolute -bottom-0.5 -left-0.5 w-4 h-4 border-b-[3px] border-l-[3px] rounded-bl-md ${isRoiPinned ? 'border-amber-300' : 'border-emerald-300'}`} />
+              <span className={`absolute -bottom-0.5 -right-0.5 w-4 h-4 border-b-[3px] border-r-[3px] rounded-br-md ${isRoiPinned ? 'border-amber-300' : 'border-emerald-300'}`} />
               {/* Center Crosshair */}
-              <span className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-3.5 h-[1.5px] bg-emerald-300/90" />
-              <span className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 h-3.5 w-[1.5px] bg-emerald-300/90" />
-              <span className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-1.5 h-1.5 rounded-full bg-emerald-300 shadow" />
+              <span className={`absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-3.5 h-[1.5px] ${isRoiPinned ? 'bg-amber-300/90' : 'bg-emerald-300/90'}`} />
+              <span className={`absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 h-3.5 w-[1.5px] ${isRoiPinned ? 'bg-amber-300/90' : 'bg-emerald-300/90'}`} />
+              <span className={`absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-1.5 h-1.5 rounded-full shadow ${isRoiPinned ? 'bg-amber-300' : 'bg-emerald-300'}`} />
               {/* Live HUD Label */}
-              <div className="absolute -top-6 left-1/2 -translate-x-1/2 px-2 py-0.5 rounded-md bg-slate-950/90 border border-emerald-400/50 text-emerald-300 text-[10px] font-mono font-black whitespace-nowrap shadow-lg">
-                🎯 ROI {sniperBoxSize}px • Click / [C]
+              <div className={`absolute -top-6 left-1/2 -translate-x-1/2 px-2 py-0.5 rounded-md bg-slate-950/90 border text-[10px] font-mono font-black whitespace-nowrap shadow-lg ${
+                isRoiPinned ? 'border-amber-400/60 text-amber-300' : 'border-emerald-400/50 text-emerald-300'
+              }`}>
+                {isRoiPinned
+                  ? `📌 GHIM ${sniperBoxWidth}×${sniperBoxHeight} • [C] Chụp`
+                  : `🎯 ROI ${sniperBoxWidth}×${sniperBoxHeight} • Click / [C]`}
               </div>
             </div>
           </div>
-        )}
+          );
+        })()}
 
         {/* ⚡ Hiệu ứng chớp màn trập khi vừa click bắt lá bài */}
         {sniperFlash && (
@@ -3625,8 +3742,8 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
             style={{
               left: `${sniperFlash.x}px`,
               top: `${sniperFlash.y}px`,
-              width: `${sniperFlash.size}px`,
-              height: `${sniperFlash.size}px`
+              width: `${sniperFlash.w}px`,
+              height: `${sniperFlash.h}px`
             }}
           />
         )}
@@ -4718,110 +4835,198 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
           </div>
         </div>
 
-        {/* 🎯 Thanh AI Sniper ROI Bám Chuột & Chụp 120fps */}
+        {/* 🎯 Thanh AI Sniper ROI + Thanh Trượt Chỉnh Rộng/Dài + Bù Phản Xạ Mắt-Tay */}
         {onAiCapture && (
-          <div className="pt-1.5 mt-1 border-t border-white/10 flex flex-wrap items-center justify-between gap-1.5">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => onToggleSniper && onToggleSniper()}
-                className={`px-2.5 py-1 rounded-lg border text-xs font-black flex items-center gap-1.5 transition-all active:scale-95 ${
-                  sniperEnabled
-                    ? 'bg-emerald-600 hover:bg-emerald-500 text-white border-emerald-400 shadow-md shadow-emerald-600/30 ring-1 ring-emerald-300/60'
-                    : 'bg-slate-800 hover:bg-slate-700 text-emerald-300 border-emerald-500/40'
-                }`}
-                title="Bật/Tắt khung ROI bám theo con chuột (Phím tắt: R). Khi bật, click vào lá bài trên video sẽ chụp AI ngay lập tức!"
-              >
-                <Crosshair className="w-3.5 h-3.5" />
-                <span>{sniperEnabled ? 'ROI Bám Chuột: BẬT (R)' : 'ROI Bám Chuột (R)'}</span>
-              </button>
-
-              <button
-                type="button"
-                disabled={aiBusy || isScanningBurst}
-                onClick={() => triggerAiCapture('sniper', sniperCursorRef.current)}
-                className="px-2.5 py-1 rounded-lg bg-gradient-to-r from-cyan-600 to-indigo-600 hover:from-cyan-500 hover:to-indigo-500 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1 shadow transition-all active:scale-95"
-                title="Chụp khung ROI tại vị trí con chuột hiện tại (Phím tắt: C)"
-              >
-                <Camera className="w-3.5 h-3.5" />
-                <span>{isScanningBurst ? `Quét ±${aiBurstRadius}F...` : (aiBusy ? 'AI đang đọc...' : 'Chụp ROI (C)')}</span>
-              </button>
-
-              <button
-                type="button"
-                disabled={aiBusy}
-                onClick={() => triggerAiCapture('full', null)}
-                className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 border border-white/10 text-[11px] font-bold flex items-center gap-1 transition-all active:scale-95"
-                title="Chụp toàn bộ màn hình video và quét nhiều lá bài cùng lúc"
-              >
-                <span>Toàn màn</span>
-              </button>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-1.5">
-              {/* Cỡ ô ROI (cũng chỉnh được bằng lăn chuột trên video) */}
-              <div className="inline-flex items-center bg-slate-950/80 border border-white/10 rounded-lg p-0.5 text-[10px] font-mono">
-                <span className="px-1.5 text-slate-400">Ô:</span>
+          <div className="pt-1.5 mt-1 border-t border-white/10 space-y-1.5">
+            {/* Hàng 1: Nút chụp + Ghim ROI + Bù phản xạ + A±5F + Xoay bài */}
+            <div className="flex flex-wrap items-center justify-between gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
-                  onClick={() => adjustSniperSize(-20)}
-                  className="px-1.5 py-0.5 rounded hover:bg-slate-800 text-slate-300 font-bold"
-                  title="Thu nhỏ khung ROI"
+                  onClick={() => onToggleSniper && onToggleSniper()}
+                  className={`px-2.5 py-1 rounded-lg border text-xs font-black flex items-center gap-1.5 transition-all active:scale-95 ${
+                    sniperEnabled
+                      ? 'bg-emerald-600 hover:bg-emerald-500 text-white border-emerald-400 shadow-md shadow-emerald-600/30 ring-1 ring-emerald-300/60'
+                      : 'bg-slate-800 hover:bg-slate-700 text-emerald-300 border-emerald-500/40'
+                  }`}
+                  title="Bật/Tắt khung ROI (Phím tắt: R)"
                 >
-                  −
+                  <Crosshair className="w-3.5 h-3.5" />
+                  <span>{sniperEnabled ? 'ROI: BẬT (R)' : 'Bật ROI (R)'}</span>
                 </button>
-                <span className="px-1 text-emerald-300 font-bold">{sniperBoxSize}px</span>
+
                 <button
                   type="button"
-                  onClick={() => adjustSniperSize(20)}
-                  className="px-1.5 py-0.5 rounded hover:bg-slate-800 text-slate-300 font-bold"
-                  title="Phóng to khung ROI"
+                  onClick={() => {
+                    setIsRoiPinned((prev) => {
+                      const next = !prev;
+                      if (next && !pinnedRoiPosRef.current) {
+                        const rect = videoContainerRef.current?.getBoundingClientRect();
+                        const initPos = sniperCursorRef.current || (rect ? { x: rect.width / 2, y: rect.height / 2 } : { x: 240, y: 160 });
+                        pinnedRoiPosRef.current = initPos;
+                        setPinnedRoiPos(initPos);
+                      }
+                      return next;
+                    });
+                  }}
+                  className={`px-2 py-1 rounded-lg border text-[11px] font-bold flex items-center gap-1 transition-all active:scale-95 ${
+                    isRoiPinned
+                      ? 'bg-amber-500/25 text-amber-300 border-amber-400/60'
+                      : 'bg-slate-800 hover:bg-slate-700 text-slate-300 border-white/10'
+                  }`}
+                  title="Ghim cố định vị trí khung ROI (click video để đặt chỗ, bấm C để chụp) thay vì bám chuột liên tục"
                 >
-                  +
+                  <Pin className="w-3 h-3" />
+                  <span>{isRoiPinned ? 'Đang Ghim' : 'Ghim ROI'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={aiBusy || isScanningBurst}
+                  onClick={() => triggerAiCapture('sniper', isRoiPinned ? pinnedRoiPosRef.current : sniperCursorRef.current)}
+                  className="px-2.5 py-1 rounded-lg bg-gradient-to-r from-cyan-600 to-indigo-600 hover:from-cyan-500 hover:to-indigo-500 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1 shadow transition-all active:scale-95"
+                  title="Chụp khung ROI hiện tại (Phím tắt: C)"
+                >
+                  <Camera className="w-3.5 h-3.5" />
+                  <span>{isScanningBurst ? `Quét ±${aiBurstRadius}F...` : (aiBusy ? 'AI đang đọc...' : 'Chụp ROI (C)')}</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={aiBusy}
+                  onClick={() => triggerAiCapture('full', null)}
+                  className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 border border-white/10 text-[11px] font-bold flex items-center gap-1 transition-all active:scale-95"
+                  title="Chụp toàn bộ màn hình video và quét nhiều lá bài cùng lúc"
+                >
+                  <span>Toàn màn</span>
                 </button>
               </div>
 
-              <button
-                type="button"
-                onClick={() => {
-                  setAiBurstRadius((prev) => {
-                    const next: 0 | 5 | 10 = prev === 5 ? 10 : (prev === 10 ? 0 : 5);
-                    try { localStorage.setItem('ai_burst_radius', String(next)); } catch {}
-                    return next;
-                  });
-                }}
-                className={`px-2 py-1 rounded-lg border text-[10px] font-bold flex items-center gap-1 transition-all ${
-                  aiBurstRadius === 5
-                    ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/45'
-                    : aiBurstRadius === 10
-                      ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40'
+              <div className="flex flex-wrap items-center gap-1.5">
+                {/* Bù độ trễ phản xạ mắt-tay */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    const steps = [0, 150, 180, 220, 300];
+                    setReactionOffsetMs((prev) => {
+                      const idx = steps.indexOf(prev);
+                      const next = steps[(idx + 1) % steps.length];
+                      try { localStorage.setItem('ai_reaction_offset_ms', String(next)); } catch {}
+                      return next;
+                    });
+                  }}
+                  className={`px-2 py-1 rounded-lg border text-[10px] font-mono font-bold transition-all ${
+                    reactionOffsetMs > 0
+                      ? 'bg-indigo-500/20 text-indigo-200 border-indigo-400/50'
                       : 'bg-slate-800 text-slate-400 border-white/10'
-                }`}
-                title="Bấm để đổi vùng quét quanh điểm bấm A (KHÔNG tua ngược video): ±5F (A-5..A+5) / ±10F / 1 Frame"
-              >
-                <Layers className="w-3 h-3" />
-                <span>{aiBurstRadius === 5 ? 'A±5F (11F)' : aiBurstRadius === 10 ? 'A±10F (21F)' : '1 Frame'}</span>
-              </button>
+                  }`}
+                  title="Tự động lùi thời gian bù độ trễ phản xạ từ lúc mắt thấy bài đến lúc tay click chuột (Bấm để đổi: 0 / -150 / -180 / -220 / -300ms)"
+                >
+                  ⚡ Bù trễ: {reactionOffsetMs > 0 ? `-${reactionOffsetMs}ms` : 'Tắt'}
+                </button>
 
-              <button
-                type="button"
-                onClick={() => {
-                  setAiAutoRotate((prev) => {
-                    const next = !prev;
-                    try { localStorage.setItem('ai_auto_rotate', String(next)); } catch {}
-                    return next;
-                  });
-                }}
-                className={`px-2 py-1 rounded-lg border text-[10px] font-bold flex items-center gap-1 transition-all ${
-                  aiAutoRotate
-                    ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
-                    : 'bg-slate-800 text-slate-400 border-white/10'
-                }`}
-                title="Tự động xoay ảnh 90°/180° khi bài bị ném nghiêng hoặc ngược đầu"
-              >
-                <RotateCw className="w-3 h-3" />
-                <span>Xoay bài</span>
-              </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAiBurstRadius((prev) => {
+                      const next: 0 | 5 | 10 = prev === 5 ? 10 : (prev === 10 ? 0 : 5);
+                      try { localStorage.setItem('ai_burst_radius', String(next)); } catch {}
+                      return next;
+                    });
+                  }}
+                  className={`px-2 py-1 rounded-lg border text-[10px] font-bold flex items-center gap-1 transition-all ${
+                    aiBurstRadius === 5
+                      ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/45'
+                      : aiBurstRadius === 10
+                        ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40'
+                        : 'bg-slate-800 text-slate-400 border-white/10'
+                  }`}
+                  title="Bấm để đổi vùng quét quanh điểm bấm A (KHÔNG tua ngược video): ±5F / ±10F / 1 Frame"
+                >
+                  <Layers className="w-3 h-3" />
+                  <span>{aiBurstRadius === 5 ? 'A±5F' : aiBurstRadius === 10 ? 'A±10F' : '1 Frame'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAiAutoRotate((prev) => {
+                      const next = !prev;
+                      try { localStorage.setItem('ai_auto_rotate', String(next)); } catch {}
+                      return next;
+                    });
+                  }}
+                  className={`px-2 py-1 rounded-lg border text-[10px] font-bold flex items-center gap-1 transition-all ${
+                    aiAutoRotate
+                      ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                      : 'bg-slate-800 text-slate-400 border-white/10'
+                  }`}
+                  title="Tự động xoay ảnh 90°/180° khi bài bị ném nghiêng hoặc ngược đầu"
+                >
+                  <RotateCw className="w-3 h-3" />
+                  <span>Xoay bài</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Hàng 2: 2 Thanh trượt chỉnh độc lập Rộng (W) & Dài/Cao (H) của khung ROI (không dùng lăn chuột!) */}
+            <div className="flex flex-wrap items-center justify-between gap-2 px-2 py-1.5 rounded-xl bg-slate-950/75 border border-white/10 text-[10px] font-mono">
+              <div className="flex flex-wrap items-center gap-3 flex-1 min-w-[260px]">
+                <label className="flex items-center gap-1.5 flex-1 min-w-[130px]">
+                  <span className="text-slate-400 font-bold whitespace-nowrap">Rộng:</span>
+                  <input
+                    type="range"
+                    min={100}
+                    max={520}
+                    step={10}
+                    value={sniperBoxWidth}
+                    onChange={(e) => setSniperBoxWidth(Number(e.target.value))}
+                    className="w-full accent-emerald-500 cursor-pointer h-1.5 bg-slate-800 rounded-lg"
+                  />
+                  <span className="text-emerald-300 font-bold w-9 text-right">{sniperBoxWidth}</span>
+                </label>
+
+                <label className="flex items-center gap-1.5 flex-1 min-w-[130px]">
+                  <span className="text-slate-400 font-bold whitespace-nowrap">Dài:</span>
+                  <input
+                    type="range"
+                    min={100}
+                    max={520}
+                    step={10}
+                    value={sniperBoxHeight}
+                    onChange={(e) => setSniperBoxHeight(Number(e.target.value))}
+                    className="w-full accent-cyan-500 cursor-pointer h-1.5 bg-slate-800 rounded-lg"
+                  />
+                  <span className="text-cyan-300 font-bold w-9 text-right">{sniperBoxHeight}</span>
+                </label>
+              </div>
+
+              {/* Nút chọn nhanh tỉ lệ khung ROI */}
+              <div className="flex items-center gap-1 flex-shrink-0">
+                {[
+                  { label: 'Vuông', w: 240, h: 240 },
+                  { label: 'Dọc', w: 200, h: 280 },
+                  { label: 'Ngang', w: 300, h: 200 },
+                  { label: 'To', w: 340, h: 340 }
+                ].map((p) => (
+                  <button
+                    key={p.label}
+                    type="button"
+                    onClick={() => {
+                      setSniperBoxWidth(p.w);
+                      setSniperBoxHeight(p.h);
+                    }}
+                    className={`px-1.5 py-0.5 rounded text-[10px] font-bold border transition-all ${
+                      sniperBoxWidth === p.w && sniperBoxHeight === p.h
+                        ? 'bg-emerald-600 text-white border-emerald-400'
+                        : 'bg-slate-800 hover:bg-slate-700 text-slate-300 border-white/10'
+                    }`}
+                    title={`Đặt khung ROI ${p.w}×${p.h}px`}
+                  >
+                    {p.label}
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
         )}

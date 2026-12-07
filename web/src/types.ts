@@ -143,12 +143,22 @@ export interface AiStatusInfo {
   error?: string;
 }
 
+export interface AiFilmstripFrame {
+  src: string;
+  tsMs: number;
+  sharpness: number;
+}
+
 export interface AiCapturePayload {
-  frames: string[]; // base64 JPEG data URLs (1 or top-3 sharpest frames)
-  timestamps: number[]; // relative ms e.g. [-33, 0, +25] or [0]
+  frames: string[]; // base64 JPEG data URLs (1 or top-3 sharpest frames sent to AI)
+  timestamps: number[]; // relative ms e.g. [-180, -140, -90] or [0]
+  filmstrip?: AiFilmstripFrame[]; // up to 6 time-spread frames around click so user can inspect & re-detect any frame
   mode: 'sniper' | 'full';
   autoRotate: boolean;
   roiSizePx?: number;
+  roiWidthPx?: number;
+  roiHeightPx?: number;
+  reactionOffsetMs?: number;
   capturedAt: number;
   sourceTimeSec?: number;
   sourceType?: 'HLS' | 'WEBRTC' | 'UPLOAD';
@@ -170,21 +180,24 @@ export interface AiCaptureMeta {
   scannedFrames?: number;
   sharpnessScores?: number[];
   burstRadius?: 0 | 5 | 10;
+  reactionOffsetMs?: number;
 }
 
 export interface AiRoundItem {
   id: string;
-  code: string; // e.g. "KH" or "HIDDEN"
-  displayShort: string; // e.g. "K♥" or "?"
+  status: 'scanning' | 'detected' | 'unrecognized' | 'hidden' | 'manual';
+  code: string; // e.g. "KH", "HIDDEN", or "" when unrecognized
+  displayShort: string; // e.g. "K♥", "?", or "—"
   vietnameseName: string;
-  suitColor: 'red' | 'black' | 'hidden';
-  remoteCardValue: string; // "1".."13" or "__hidden__"
+  suitColor: 'red' | 'black' | 'hidden' | 'empty';
+  remoteCardValue: string; // "1".."13", "__hidden__", or "" when unrecognized
   confidence: number;
   votes: number;
   totalModels: number;
   sentToApp: boolean;
   capturedAt: number;
   snapshotFrames: string[];
+  filmstrip?: AiFilmstripFrame[];
   bestFrameIndex: number;
   timestamps: number[];
   captureMeta?: AiCaptureMeta;

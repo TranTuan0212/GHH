@@ -834,16 +834,30 @@ class CardVisionAIService {
 
           prelim = this.fuseDetections(perFrameDets[centerIdx], activeModels, 1, 'sniper', 0.25);
 
-          // If still not strong multi-model consensus, also run tighter 175px shrink (nails 2♣ vs 2♠ & extreme close-ups!)
+          // If still not strong multi-model consensus, run tighter 175px shrink:
+          // - If 240px already had signal (like 2♣/2♠ close-up), run full activeModels to lock 2/3 exact suit consensus!
+          // - If 240px returned 0 detections across all models, fast-probe 175px first to avoid wasting 700ms on smeared frames!
           if (!isStrongEnough(prelim)) {
             const cfg175 = { allowUpscale: false, maxFit: 175, enhance: true, padBg: DARK_FELT };
             const prep175 = await this.prepareTensor(buffers[centerIdx], cfg175);
             passesRun.push('sniper:corner_175');
-            const dets175 = await this.runModelsOnTensor(activeModels, prep175, confThreshold, centerIdx, 'corner175');
-            allDets.push(...dets175);
-            perFrameDets[centerIdx].push(...dets175);
-            if (dets175.length > 0 && dets240.length === 0) winningPrepCfg = cfg175;
-
+            if (dets240.length > 0) {
+              const dets175 = await this.runModelsOnTensor(activeModels, prep175, confThreshold, centerIdx, 'corner175');
+              allDets.push(...dets175);
+              perFrameDets[centerIdx].push(...dets175);
+            } else {
+              const dets175Fast = await this.runModelsOnTensor(helperModels, prep175, confThreshold, centerIdx, 'corner175');
+              allDets.push(...dets175Fast);
+              perFrameDets[centerIdx].push(...dets175Fast);
+              if (dets175Fast.length > 0) {
+                if (heavyModels.length > 0) {
+                  const dets175Heavy = await this.runModelsOnTensor(heavyModels, prep175, confThreshold, centerIdx, 'corner175_h');
+                  allDets.push(...dets175Heavy);
+                  perFrameDets[centerIdx].push(...dets175Heavy);
+                }
+                winningPrepCfg = cfg175;
+              }
+            }
             prelim = this.fuseDetections(perFrameDets[centerIdx], activeModels, 1, 'sniper', 0.25);
           }
         }
@@ -953,21 +967,27 @@ class CardVisionAIService {
       for (let i = 0; i < frames.length; i++) {
         if (i === centerIdx) continue;
         const tf = Date.now();
-        // Reuse the EXACT winning scale discovered on center frame (so close-up corners confirm cleanly in ~150ms!)
-        const modelsForNeighbor = centerHasCard ? helperModels : activeModels;
+        // Always fast-probe neighbor frames with helperModels (~160ms) first so unreadable frames never stall 9s!
+        // Only invoke heavyModels (YOLOv8l) when a neighbor actually rescues a missed center frame.
         const prepN = await this.prepareTensor(buffers[i], winningPrepCfg);
-        passesRun.push(`burst_f${i}:${centerHasCard ? 'confirm' : 'rescue'}`);
-        let nDets = await this.runModelsOnTensor(modelsForNeighbor, prepN, confThreshold, i, `burst${i}`);
-        // If center frame was totally blurred/empty and neighbor at 520px also missed, rescue neighbor at close-up 210px!
+        passesRun.push(`burst_f${i}:${centerHasCard ? 'confirm' : 'probe'}`);
+        let nDets = await this.runModelsOnTensor(helperModels, prepN, confThreshold, i, `burst${i}`);
         if (!centerHasCard && nDets.length === 0 && mode === 'sniper' && winningPrepCfg.maxFit > 260) {
           const prepNClose = await this.prepareTensor(buffers[i], {
             allowUpscale: false,
-            maxFit: 210,
+            maxFit: 220,
             enhance: true,
             padBg: DARK_FELT
           });
-          passesRun.push(`burst_f${i}:corner_210`);
-          nDets = await this.runModelsOnTensor(helperModels, prepNClose, confThreshold, i, `burst${i}_c210`);
+          passesRun.push(`burst_f${i}:corner_220`);
+          nDets = await this.runModelsOnTensor(helperModels, prepNClose, confThreshold, i, `burst${i}_c220`);
+          if (nDets.length > 0 && heavyModels.length > 0) {
+            const heavyRescue = await this.runModelsOnTensor(heavyModels, prepNClose, confThreshold, i, `burst${i}_c220_h`);
+            nDets.push(...heavyRescue);
+          }
+        } else if (!centerHasCard && nDets.length > 0 && heavyModels.length > 0) {
+          const heavyRescue = await this.runModelsOnTensor(heavyModels, prepN, confThreshold, i, `burst${i}_h`);
+          nDets.push(...heavyRescue);
         }
         allDets.push(...nDets);
         perFrameDets[i].push(...nDets);
