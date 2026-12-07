@@ -158,7 +158,7 @@ export interface AiCapturePayload {
   cropHeight?: number;
   scannedFrames?: number;
   sharpnessScores?: number[];
-  burstRadius?: 0 | 3 | 10;
+  burstRadius?: 0 | 5 | 10;
 }
 
 export interface AiCaptureMeta {
@@ -169,7 +169,7 @@ export interface AiCaptureMeta {
   cropHeight?: number;
   scannedFrames?: number;
   sharpnessScores?: number[];
-  burstRadius?: 0 | 3 | 10;
+  burstRadius?: 0 | 5 | 10;
 }
 
 export interface AiRoundItem {
