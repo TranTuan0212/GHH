@@ -31,9 +31,11 @@ import {
   Sparkles,
   Settings,
   RefreshCw,
-  Calculator
+  Calculator,
+  Crosshair,
+  Layers
 } from 'lucide-react';
-import { StreamSession } from '../types';
+import { StreamSession, AiCapturePayload } from '../types';
 import { LiveFloatingKeypad } from './LiveFloatingKeypad';
 
 export interface TextOverlay {
@@ -99,6 +101,11 @@ interface LivePlayerProps {
   onFinishRound?: () => void;
   finishRoundTrigger?: number;
   onFullscreenChange?: (isFullscreen: boolean) => void;
+  sniperEnabled?: boolean;
+  onToggleSniper?: () => void;
+  aiBusy?: boolean;
+  onAiCapture?: (payload: AiCapturePayload) => void;
+  isSplitView?: boolean;
 }
 
 export const LivePlayer: React.FC<LivePlayerProps> = ({
@@ -109,6 +116,11 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
   onFinishRound,
   finishRoundTrigger,
   onFullscreenChange,
+  sniperEnabled = false,
+  onToggleSniper,
+  aiBusy = false,
+  onAiCapture,
+  isSplitView = false,
 }) => {
   const liveVideoRef = useRef<HTMLVideoElement | null>(null);
   const replayVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -237,6 +249,287 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
     isFlippedRef.current = isFlipped;
   }, [isFlipped]);
 
+  // 🎯 Cursor-Following Sniper ROI & 120fps AI Capture State
+  const [sniperCursor, setSniperCursor] = useState<{ x: number; y: number } | null>(null);
+  const sniperCursorRef = useRef<{ x: number; y: number } | null>(null);
+  const [sniperBoxSize, setSniperBoxSize] = useState<number>(() => {
+    try {
+      const saved = parseInt(localStorage.getItem('ai_sniper_box_size') || '240', 10);
+      return Number.isFinite(saved) ? Math.max(120, Math.min(440, saved)) : 240;
+    } catch {
+      return 240;
+    }
+  });
+  const sniperBoxSizeRef = useRef<number>(sniperBoxSize);
+  sniperBoxSizeRef.current = sniperBoxSize;
+
+  const [aiBurstEnabled, setAiBurstEnabled] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('ai_burst_enabled');
+      return saved !== null ? saved === 'true' : true;
+    } catch {
+      return true;
+    }
+  });
+  const aiBurstEnabledRef = useRef<boolean>(aiBurstEnabled);
+  aiBurstEnabledRef.current = aiBurstEnabled;
+
+  const [aiAutoRotate, setAiAutoRotate] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('ai_auto_rotate');
+      return saved !== null ? saved === 'true' : true;
+    } catch {
+      return true;
+    }
+  });
+  const aiAutoRotateRef = useRef<boolean>(aiAutoRotate);
+  aiAutoRotateRef.current = aiAutoRotate;
+
+  const [sniperFlash, setSniperFlash] = useState<{ x: number; y: number; size: number } | null>(null);
+  const sniperEnabledRef = useRef<boolean>(sniperEnabled);
+  sniperEnabledRef.current = sniperEnabled;
+  const onAiCaptureRef = useRef(onAiCapture);
+  onAiCaptureRef.current = onAiCapture;
+  const onToggleSniperRef = useRef(onToggleSniper);
+  onToggleSniperRef.current = onToggleSniper;
+  const rotationRef = useRef<number>(rotation);
+  rotationRef.current = rotation;
+  const stepFpsRef = useRef<60 | 120>(stepFps);
+  stepFpsRef.current = stepFps;
+  const isCapturingAiRef = useRef<boolean>(false);
+  const lastCaptureAtRef = useRef<number>(0);
+
+  const adjustSniperSize = useCallback((delta: number) => {
+    setSniperBoxSize((prev) => {
+      const next = Math.max(120, Math.min(440, prev + delta));
+      try { localStorage.setItem('ai_sniper_box_size', String(next)); } catch {}
+      return next;
+    });
+  }, []);
+
+  const captureSingleFrameFromVideo = useCallback(
+    (vid: HTMLVideoElement, mode: 'sniper' | 'full', cursorInContainer: { x: number; y: number } | null): string | null => {
+      const vw = vid.videoWidth;
+      const vh = vid.videoHeight;
+      if (!vw || !vh) return null;
+
+      const rot = ((rotationRef.current % 360) + 360) % 360;
+      const dispW = rot % 180 === 0 ? vw : vh;
+      const dispH = rot % 180 === 0 ? vh : vw;
+
+      const fullCanvas = document.createElement('canvas');
+      fullCanvas.width = dispW;
+      fullCanvas.height = dispH;
+      const fctx = fullCanvas.getContext('2d');
+      if (!fctx) return null;
+
+      fctx.save();
+      fctx.translate(dispW / 2, dispH / 2);
+      if (isFlippedRef.current) {
+        fctx.scale(-1, 1);
+      }
+      if (rot !== 0) {
+        fctx.rotate((rot * Math.PI) / 180);
+      }
+      fctx.drawImage(vid, -vw / 2, -vh / 2, vw, vh);
+      fctx.restore();
+
+      if (mode === 'full') {
+        const maxSide = 1280;
+        if (Math.max(dispW, dispH) > maxSide) {
+          const sc = maxSide / Math.max(dispW, dispH);
+          const outCanvas = document.createElement('canvas');
+          outCanvas.width = Math.round(dispW * sc);
+          outCanvas.height = Math.round(dispH * sc);
+          const octx = outCanvas.getContext('2d');
+          if (octx) {
+            octx.drawImage(fullCanvas, 0, 0, outCanvas.width, outCanvas.height);
+            return outCanvas.toDataURL('image/jpeg', 0.90);
+          }
+        }
+        return fullCanvas.toDataURL('image/jpeg', 0.90);
+      }
+
+      // Sniper ROI crop around cursor position (exact native resolution, accounts for letterbox/pillarbox)
+      const container = videoContainerRef.current;
+      const rect = container?.getBoundingClientRect();
+      let normX = 0.5;
+      let normY = 0.5;
+      let natBoxW = Math.min(dispW, Math.max(220, Math.round(dispW * 0.28)));
+      let natBoxH = natBoxW;
+
+      if (rect && rect.width > 0 && rect.height > 0) {
+        const containerRatio = rect.width / rect.height;
+        const videoRatio = dispW / dispH;
+        let actualRenderW = rect.width;
+        let actualRenderH = rect.height;
+        let offsetX = 0;
+        let offsetY = 0;
+        if (videoRatio > containerRatio) {
+          actualRenderW = rect.width;
+          actualRenderH = rect.width / videoRatio;
+          offsetY = (rect.height - actualRenderH) / 2;
+        } else {
+          actualRenderH = rect.height;
+          actualRenderW = rect.height * videoRatio;
+          offsetX = (rect.width - actualRenderW) / 2;
+        }
+
+        const cx = cursorInContainer ? cursorInContainer.x : rect.width / 2;
+        const cy = cursorInContainer ? cursorInContainer.y : rect.height / 2;
+        normX = Math.max(0.02, Math.min(0.98, (cx - offsetX) / Math.max(1, actualRenderW)));
+        normY = Math.max(0.02, Math.min(0.98, (cy - offsetY) / Math.max(1, actualRenderH)));
+
+        const boxPx = sniperBoxSizeRef.current;
+        natBoxW = Math.max(120, Math.min(dispW, Math.round((boxPx / Math.max(1, actualRenderW)) * dispW)));
+        natBoxH = Math.max(120, Math.min(dispH, Math.round((boxPx / Math.max(1, actualRenderH)) * dispH)));
+      }
+
+      const centerPxX = normX * dispW;
+      const centerPxY = normY * dispH;
+      const sx = Math.max(0, Math.min(dispW - natBoxW, Math.round(centerPxX - natBoxW / 2)));
+      const sy = Math.max(0, Math.min(dispH - natBoxH, Math.round(centerPxY - natBoxH / 2)));
+      const sw = Math.min(natBoxW, dispW - sx);
+      const sh = Math.min(natBoxH, dispH - sy);
+
+      const roiCanvas = document.createElement('canvas');
+      roiCanvas.width = sw;
+      roiCanvas.height = sh;
+      const rctx = roiCanvas.getContext('2d');
+      if (!rctx) return null;
+      rctx.drawImage(fullCanvas, sx, sy, sw, sh, 0, 0, sw, sh);
+      return roiCanvas.toDataURL('image/jpeg', 0.92);
+    },
+    []
+  );
+
+  const waitVideoSeek = (vid: HTMLVideoElement, targetTime: number, timeoutMs = 170): Promise<void> => {
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        vid.removeEventListener('seeked', finish);
+        resolve();
+      };
+      const timer = window.setTimeout(finish, timeoutMs);
+      vid.addEventListener('seeked', () => {
+        window.clearTimeout(timer);
+        finish();
+      }, { once: true });
+      try {
+        vid.currentTime = Math.max(0, targetTime);
+      } catch {
+        window.clearTimeout(timer);
+        finish();
+      }
+    });
+  };
+
+  const triggerAiCapture = useCallback(
+    async (mode: 'sniper' | 'full', explicitCursor?: { x: number; y: number } | null) => {
+      const cb = onAiCaptureRef.current;
+      if (!cb) return;
+      const now = Date.now();
+      if (isCapturingAiRef.current || now - lastCaptureAtRef.current < 160) return;
+
+      const activeVid =
+        isLiveRef.current && hasLiveFrameRef.current && liveVideoRef.current && liveVideoRef.current.videoWidth > 0
+          ? liveVideoRef.current
+          : replayVideoRef.current;
+
+      if (!activeVid || activeVid.videoWidth === 0 || activeVid.videoHeight === 0) {
+        return;
+      }
+
+      isCapturingAiRef.current = true;
+      lastCaptureAtRef.current = now;
+
+      const cursorPos = explicitCursor !== undefined ? explicitCursor : sniperCursorRef.current;
+      const containerRect = videoContainerRef.current?.getBoundingClientRect();
+      if (mode === 'sniper') {
+        const fx = cursorPos ? cursorPos.x : (containerRect ? containerRect.width / 2 : 200);
+        const fy = cursorPos ? cursorPos.y : (containerRect ? containerRect.height / 2 : 150);
+        setSniperFlash({ x: fx, y: fy, size: sniperBoxSizeRef.current });
+        window.setTimeout(() => setSniperFlash(null), 260);
+      }
+
+      try {
+        const wantBurst = mode === 'sniper' && aiBurstEnabledRef.current;
+        const frames: string[] = [];
+        const timestamps: number[] = [];
+        const sourceTimeSec = activeVid.currentTime || 0;
+
+        if (!wantBurst) {
+          const f0 = captureSingleFrameFromVideo(activeVid, mode, cursorPos);
+          if (f0) {
+            frames.push(f0);
+            timestamps.push(0);
+          }
+        } else if (!isLiveRef.current && activeVid === replayVideoRef.current) {
+          // Slow-Mo / Replay 120fps: capture exact T - 1/fps, T, T + 1/fps!
+          const dt = 1 / stepFpsRef.current;
+          const dtMs = Math.round(dt * 1000);
+          const wasPlaying = !activeVid.paused;
+          if (wasPlaying) activeVid.pause();
+
+          const origTime = activeVid.currentTime;
+          const frameCenter = captureSingleFrameFromVideo(activeVid, mode, cursorPos);
+
+          let framePrev: string | null = null;
+          let frameNext: string | null = null;
+          if (origTime - dt >= 0) {
+            await waitVideoSeek(activeVid, origTime - dt);
+            framePrev = captureSingleFrameFromVideo(activeVid, mode, cursorPos);
+          }
+          const maxT = activeVid.buffered.length > 0 ? activeVid.buffered.end(activeVid.buffered.length - 1) : origTime + dt;
+          if (origTime + dt <= maxT) {
+            await waitVideoSeek(activeVid, origTime + dt);
+            frameNext = captureSingleFrameFromVideo(activeVid, mode, cursorPos);
+          }
+          await waitVideoSeek(activeVid, origTime, 120);
+          if (wasPlaying) {
+            activeVid.play().catch(() => {});
+          }
+
+          if (framePrev) { frames.push(framePrev); timestamps.push(-dtMs); }
+          if (frameCenter) { frames.push(frameCenter); timestamps.push(0); }
+          if (frameNext) { frames.push(frameNext); timestamps.push(dtMs); }
+        } else {
+          // Live WebRTC: capture 3 rapid consecutive animation frames (~16ms apart) without interrupting Live!
+          const f1 = captureSingleFrameFromVideo(activeVid, mode, cursorPos);
+          if (f1) { frames.push(f1); timestamps.push(-16); }
+          await new Promise((r) => requestAnimationFrame(() => r(null)));
+          const f2 = captureSingleFrameFromVideo(activeVid, mode, cursorPos);
+          if (f2) { frames.push(f2); timestamps.push(0); }
+          await new Promise((r) => requestAnimationFrame(() => r(null)));
+          const f3 = captureSingleFrameFromVideo(activeVid, mode, cursorPos);
+          if (f3) { frames.push(f3); timestamps.push(16); }
+        }
+
+        if (frames.length > 0) {
+          cb({
+            frames,
+            timestamps,
+            mode,
+            autoRotate: aiAutoRotateRef.current,
+            roiSizePx: mode === 'sniper' ? sniperBoxSizeRef.current : undefined,
+            capturedAt: Date.now(),
+            sourceTimeSec
+          });
+        }
+      } catch (err) {
+        console.warn('[LivePlayer] AI capture error:', err);
+      } finally {
+        isCapturingAiRef.current = false;
+      }
+    },
+    [captureSingleFrameFromVideo]
+  );
+
+  const triggerAiCaptureRef = useRef(triggerAiCapture);
+  triggerAiCaptureRef.current = triggerAiCapture;
+
   useEffect(() => {
     if (!socket) return;
     const onCameraState = (data: any) => {
@@ -283,6 +576,21 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
     if (target.closest('button') || target.closest('[data-text-overlay="true"]') || target.closest('[data-ptz-toolbar="true"]') || target.closest('[data-pip-window="true"]') || target.closest('[data-live-keypad="true"]')) {
       return;
     }
+
+    // 🎯 Khi đang bật chế độ ROI Bám Chuột: Click vào lá bài sẽ CHỤP & NHẬN DIỆN AI NGAY (cả Live lẫn Slow-Mo 120fps)
+    if (sniperEnabledRef.current && onAiCaptureRef.current) {
+      e.stopPropagation();
+      const container = videoContainerRef.current;
+      if (!container) return;
+      const rect = container.getBoundingClientRect();
+      const clickX = e.clientX - rect.left;
+      const clickY = e.clientY - rect.top;
+      sniperCursorRef.current = { x: clickX, y: clickY };
+      setSniperCursor({ x: clickX, y: clickY });
+      triggerAiCaptureRef.current('sniper', { x: clickX, y: clickY });
+      return;
+    }
+
     if (!isLiveRef.current) return;
     const container = videoContainerRef.current;
     if (!container) return;
@@ -2496,6 +2804,18 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
       return;
     }
 
+    if ((e.key === 'c' || e.key === 'C') && onAiCaptureRef.current) {
+      e.preventDefault();
+      triggerAiCaptureRef.current('sniper', sniperCursorRef.current);
+      return;
+    }
+
+    if ((e.key === 'r' || e.key === 'R') && onToggleSniperRef.current) {
+      e.preventDefault();
+      onToggleSniperRef.current();
+      return;
+    }
+
     if (e.key === 'Escape' && isFullscreen) {
       e.preventDefault();
       toggleFullscreen();
@@ -2842,13 +3162,77 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
       <div
         ref={videoContainerRef}
         onClick={handleLiveVideoClick}
-        onDoubleClick={toggleFullscreen}
+        onDoubleClick={sniperEnabled ? undefined : toggleFullscreen}
+        onMouseMove={(e) => {
+          if (!onAiCaptureRef.current) return;
+          const rect = e.currentTarget.getBoundingClientRect();
+          const pos = { x: e.clientX - rect.left, y: e.clientY - rect.top };
+          sniperCursorRef.current = pos;
+          if (sniperEnabledRef.current) {
+            setSniperCursor(pos);
+          }
+        }}
+        onMouseLeave={() => {
+          setSniperCursor(null);
+        }}
+        onWheel={(e) => {
+          if (!sniperEnabledRef.current) return;
+          e.preventDefault();
+          adjustSniperSize(e.deltaY < 0 ? 20 : -20);
+        }}
         style={{ touchAction: 'none' }}
-        className={`relative w-full bg-black flex items-center justify-center group overflow-hidden select-none cursor-pointer ${
-          isFullscreen ? 'flex-1 h-full max-h-none aspect-auto' : 'aspect-video max-h-[58vh]'
+        className={`relative w-full bg-black flex items-center justify-center group overflow-hidden select-none ${
+          sniperEnabled ? 'cursor-crosshair' : 'cursor-pointer'
+        } ${
+          isFullscreen ? 'flex-1 h-full max-h-none aspect-auto' : (isSplitView ? 'aspect-video max-h-[62vh]' : 'aspect-video max-h-[58vh]')
         }`}
-        title="Chạm bất kỳ đâu để lấy nét. Nhấp đúp chuột để Phóng to / Thu nhỏ toàn màn hình (F)."
+        title={
+          sniperEnabled
+            ? 'ROI Bám Chuột đang BẬT: Click chuột trái (hoặc phím C) để chụp lá bài. Lăn chuột để chỉnh cỡ ô ROI.'
+            : 'Chạm bất kỳ đâu để lấy nét. Nhấp đúp chuột để Phóng to / Thu nhỏ toàn màn hình (F).'
+        }
       >
+        {/* 🎯 KHUNG ROI BÁM THEO CON CHUỘT (Sniper Reticle) */}
+        {sniperEnabled && sniperCursor && (
+          <div
+            className="absolute pointer-events-none z-40 -translate-x-1/2 -translate-y-1/2"
+            style={{
+              left: `${sniperCursor.x}px`,
+              top: `${sniperCursor.y}px`,
+              width: `${sniperBoxSize}px`,
+              height: `${sniperBoxSize}px`
+            }}
+          >
+            <div className="relative w-full h-full rounded-xl border-2 border-emerald-400/90 bg-emerald-400/[0.06] shadow-[0_0_24px_rgba(16,185,129,0.35)]">
+              {/* 4 Corner L-Brackets */}
+              <span className="absolute -top-0.5 -left-0.5 w-4 h-4 border-t-[3px] border-l-[3px] border-emerald-300 rounded-tl-md" />
+              <span className="absolute -top-0.5 -right-0.5 w-4 h-4 border-t-[3px] border-r-[3px] border-emerald-300 rounded-tr-md" />
+              <span className="absolute -bottom-0.5 -left-0.5 w-4 h-4 border-b-[3px] border-l-[3px] border-emerald-300 rounded-bl-md" />
+              <span className="absolute -bottom-0.5 -right-0.5 w-4 h-4 border-b-[3px] border-r-[3px] border-emerald-300 rounded-br-md" />
+              {/* Center Crosshair */}
+              <span className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-3.5 h-[1.5px] bg-emerald-300/90" />
+              <span className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 h-3.5 w-[1.5px] bg-emerald-300/90" />
+              <span className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-1.5 h-1.5 rounded-full bg-emerald-300 shadow" />
+              {/* Live HUD Label */}
+              <div className="absolute -top-6 left-1/2 -translate-x-1/2 px-2 py-0.5 rounded-md bg-slate-950/90 border border-emerald-400/50 text-emerald-300 text-[10px] font-mono font-black whitespace-nowrap shadow-lg">
+                🎯 ROI {sniperBoxSize}px • Click / [C]
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* ⚡ Hiệu ứng chớp màn trập khi vừa click bắt lá bài */}
+        {sniperFlash && (
+          <div
+            className="absolute pointer-events-none z-50 -translate-x-1/2 -translate-y-1/2 rounded-xl border-4 border-white bg-emerald-400/25 shadow-[0_0_40px_rgba(16,185,129,0.9)] transition-all duration-150"
+            style={{
+              left: `${sniperFlash.x}px`,
+              top: `${sniperFlash.y}px`,
+              width: `${sniperFlash.size}px`,
+              height: `${sniperFlash.size}px`
+            }}
+          />
+        )}
         {/* 🎯 Khung ngắm Lấy Nét Tap-to-Focus màu vàng chớp sáng trên video */}
         {remoteFocusPoint && (
           <div
@@ -2921,7 +3305,9 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
             </div>
 
             <div className="text-[9px] text-slate-400/90 font-medium bg-black/60 backdrop-blur px-2 py-0.5 rounded-md pointer-events-none border border-white/5">
-              💡 Chạm vào bàn Live để lấy nét điểm đó
+              {sniperEnabled
+                ? '🎯 ROI Bám Chuột BẬT: Click video để chụp AI (nhấn R để lấy nét)'
+                : '💡 Chạm vào bàn Live để lấy nét điểm đó'}
             </div>
           </div>
         )}
@@ -2970,6 +3356,7 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
         {/* Thẻ 2: HLS DVR Replay & HLS Live Fallback (MÀN HÌNH TO KHI TUA) */}
         <video
           ref={replayVideoRef}
+          crossOrigin="anonymous"
           className={`w-full h-full object-contain bg-black transition-opacity duration-150 ${
             !isLive || !hasLiveFrame ? 'opacity-100 z-20 pointer-events-auto' : 'opacity-0 invisible z-0 pointer-events-none'
           }`}
@@ -3016,6 +3403,7 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
         >
           <video
             ref={liveVideoRef}
+            crossOrigin="anonymous"
             className="w-full h-full object-contain bg-black pointer-events-none opacity-100"
             style={{
               transform: `scaleX(${isFlipped ? -1 : 1}) rotate(${rotation}deg) scale(${rotation % 180 === 0 ? 1 : (sourceIsPortrait ? 16 / 9 : 9 / 16)}) translateZ(0)`,
@@ -3460,8 +3848,8 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
         </div>
 
         {/* Action Controls */}
-        <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-1.5 pt-0.5">
-          <div className="flex items-center justify-between sm:justify-start space-x-1 sm:space-x-1.5">
+        <div className="flex flex-wrap items-center justify-between gap-1.5 pt-0.5">
+          <div className="flex flex-wrap items-center gap-1 sm:gap-1.5">
             <button
               onClick={togglePlay}
               className="p-1.5 sm:p-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white shadow-md shadow-indigo-600/30 transition-all flex-shrink-0"
@@ -3917,6 +4305,112 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
             </button>
           </div>
         </div>
+
+        {/* 🎯 Thanh AI Sniper ROI Bám Chuột & Chụp 120fps */}
+        {onAiCapture && (
+          <div className="pt-1.5 mt-1 border-t border-white/10 flex flex-wrap items-center justify-between gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => onToggleSniper && onToggleSniper()}
+                className={`px-2.5 py-1 rounded-lg border text-xs font-black flex items-center gap-1.5 transition-all active:scale-95 ${
+                  sniperEnabled
+                    ? 'bg-emerald-600 hover:bg-emerald-500 text-white border-emerald-400 shadow-md shadow-emerald-600/30 ring-1 ring-emerald-300/60'
+                    : 'bg-slate-800 hover:bg-slate-700 text-emerald-300 border-emerald-500/40'
+                }`}
+                title="Bật/Tắt khung ROI bám theo con chuột (Phím tắt: R). Khi bật, click vào lá bài trên video sẽ chụp AI ngay lập tức!"
+              >
+                <Crosshair className="w-3.5 h-3.5" />
+                <span>{sniperEnabled ? 'ROI Bám Chuột: BẬT (R)' : 'ROI Bám Chuột (R)'}</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={aiBusy}
+                onClick={() => triggerAiCapture('sniper', sniperCursorRef.current)}
+                className="px-2.5 py-1 rounded-lg bg-gradient-to-r from-cyan-600 to-indigo-600 hover:from-cyan-500 hover:to-indigo-500 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1 shadow transition-all active:scale-95"
+                title="Chụp khung ROI tại vị trí con chuột hiện tại (Phím tắt: C)"
+              >
+                <Camera className="w-3.5 h-3.5" />
+                <span>{aiBusy ? 'Đang đọc...' : 'Chụp ROI (C)'}</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={aiBusy}
+                onClick={() => triggerAiCapture('full', null)}
+                className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 border border-white/10 text-[11px] font-bold flex items-center gap-1 transition-all active:scale-95"
+                title="Chụp toàn bộ màn hình video và quét nhiều lá bài cùng lúc"
+              >
+                <span>Toàn màn</span>
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              {/* Cỡ ô ROI (cũng chỉnh được bằng lăn chuột trên video) */}
+              <div className="inline-flex items-center bg-slate-950/80 border border-white/10 rounded-lg p-0.5 text-[10px] font-mono">
+                <span className="px-1.5 text-slate-400">Ô:</span>
+                <button
+                  type="button"
+                  onClick={() => adjustSniperSize(-20)}
+                  className="px-1.5 py-0.5 rounded hover:bg-slate-800 text-slate-300 font-bold"
+                  title="Thu nhỏ khung ROI"
+                >
+                  −
+                </button>
+                <span className="px-1 text-emerald-300 font-bold">{sniperBoxSize}px</span>
+                <button
+                  type="button"
+                  onClick={() => adjustSniperSize(20)}
+                  className="px-1.5 py-0.5 rounded hover:bg-slate-800 text-slate-300 font-bold"
+                  title="Phóng to khung ROI"
+                >
+                  +
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setAiBurstEnabled((prev) => {
+                    const next = !prev;
+                    try { localStorage.setItem('ai_burst_enabled', String(next)); } catch {}
+                    return next;
+                  });
+                }}
+                className={`px-2 py-1 rounded-lg border text-[10px] font-bold flex items-center gap-1 transition-all ${
+                  aiBurstEnabled
+                    ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40'
+                    : 'bg-slate-800 text-slate-400 border-white/10'
+                }`}
+                title="Chụp kèm ±1 frame (3 frame liên tiếp ở 120fps) để AI chọn ảnh nét nhất khi bài đang ném"
+              >
+                <Layers className="w-3 h-3" />
+                <span>±1 Frame</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setAiAutoRotate((prev) => {
+                    const next = !prev;
+                    try { localStorage.setItem('ai_auto_rotate', String(next)); } catch {}
+                    return next;
+                  });
+                }}
+                className={`px-2 py-1 rounded-lg border text-[10px] font-bold flex items-center gap-1 transition-all ${
+                  aiAutoRotate
+                    ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                    : 'bg-slate-800 text-slate-400 border-white/10'
+                }`}
+                title="Tự động xoay ảnh 90°/180° khi bài bị ném nghiêng hoặc ngược đầu"
+              >
+                <RotateCw className="w-3 h-3" />
+                <span>Xoay bài</span>
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Modal Popup Chèn Chữ Lên Video */}

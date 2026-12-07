@@ -76,3 +76,98 @@ export interface DataEntry {
 }
 
 export type CardEntry = DataEntry;
+
+export type SplitLayoutMode = '60-40' | '50-50' | 'single';
+
+export interface AiCardBox {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+}
+
+export interface AiDetectedCard {
+  code: string;
+  rank: string;
+  suit: 'S' | 'C' | 'D' | 'H';
+  suitSymbol: string;
+  suitColor: 'red' | 'black';
+  displayShort: string;
+  vietnameseName: string;
+  remoteCardValue: string;
+  confidence: number;
+  rawMaxConf: number;
+  votes: number;
+  totalModels: number;
+  modelNames: string[];
+  frameVotes: number;
+  totalFrames: number;
+  pipsDetected: number;
+  box: AiCardBox;
+}
+
+export interface AiFrameSummary {
+  index: number;
+  timestampMs?: number;
+  cards: Array<{ code: string; displayShort: string; confidence: number; votes: number }>;
+  topCode: string | null;
+  topConfidence: number;
+  elapsedMs: number;
+}
+
+export interface AiDetectResponse {
+  ok: boolean;
+  cards: AiDetectedCard[];
+  primaryCard: AiDetectedCard | null;
+  frameResults: AiFrameSummary[];
+  bestFrameIndex: number;
+  elapsedMs: number;
+  modelsUsed: string[];
+  totalParamsM: number;
+  mode: 'sniper' | 'full';
+  quality: 'ultra' | 'fast';
+  passesRun: string[];
+  error?: string;
+}
+
+export interface AiStatusInfo {
+  ready: boolean;
+  loading: boolean;
+  cpuCores: number;
+  modelsDir: string;
+  loadedModels: Array<{ id: string; label: string; paramsM: number; weight: number; sizeMB: number }>;
+  totalParamsM: number;
+  missingModels: string[];
+  missingDependencies: string[];
+  setupCommand: string;
+  error?: string;
+}
+
+export interface AiCapturePayload {
+  frames: string[]; // base64 JPEG data URLs (1 or 3 frames)
+  timestamps: number[]; // relative ms e.g. [-8, 0, +8] or [0]
+  mode: 'sniper' | 'full';
+  autoRotate: boolean;
+  roiSizePx?: number;
+  capturedAt: number;
+  sourceTimeSec?: number;
+}
+
+export interface AiRoundItem {
+  id: string;
+  code: string; // e.g. "KH" or "HIDDEN"
+  displayShort: string; // e.g. "K♥" or "?"
+  vietnameseName: string;
+  suitColor: 'red' | 'black' | 'hidden';
+  remoteCardValue: string; // "1".."13" or "__hidden__"
+  confidence: number;
+  votes: number;
+  totalModels: number;
+  sentToApp: boolean;
+  capturedAt: number;
+  snapshotFrames: string[];
+  bestFrameIndex: number;
+  timestamps: number[];
+  result?: AiDetectResponse;
+}
+

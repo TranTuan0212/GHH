@@ -11,6 +11,7 @@ import { authRouter, JWT_SECRET } from './routes/auth';
 import { adminRouter } from './routes/admin';
 import { streamRouter, setSocketServer } from './routes/stream';
 import { licenseRouter } from './routes/license';
+import { aiRouter } from './routes/ai';
 import { db } from './db';
 import { startNativeMediaServer, setStreamEndedHandler, resetReplaySession, isRtcRelayActive, isRtcRelayFailed, ensureRtcRelay, RTC_RELAY_SUFFIX } from './mediaServer';
 import { getLocalIpAddresses, resolveRtmpHostForClient, classifyConnection } from './utils/network';
@@ -192,6 +193,7 @@ app.use('/api/auth', realtimeUserChanges, authRouter);
 app.use('/api/admin', realtimeUserChanges, adminRouter);
 app.use('/api/license', realtimeUserChanges, licenseRouter);
 app.use('/api/stream', streamRouter);
+app.use('/api/ai', aiRouter);
 
 
 // Health check

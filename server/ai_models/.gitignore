@@ -1,0 +1,4 @@
+# lgd3.onnx & lgd4.onnx download directly from HuggingFace via `node scripts/setup_ai_models.js`
+# yolov8l_cards.onnx (87.6MB, FP16-weight->FP32) & classes.json ARE tracked in git so VPS needs zero Python/PyTorch!
+lgd3.onnx
+lgd4.onnx

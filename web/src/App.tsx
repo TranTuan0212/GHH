@@ -1,11 +1,39 @@
-import React, { useEffect, useState, useRef } from 'react';
+import React, { useEffect, useState, useRef, useCallback } from 'react';
 import { io, Socket } from 'socket.io-client';
-import { User, StreamSession, GpsLog, CardEntry } from './types';
+import {
+  User,
+  StreamSession,
+  GpsLog,
+  SplitLayoutMode,
+  AiStatusInfo,
+  AiDetectResponse,
+  AiDetectedCard,
+  AiCapturePayload,
+  AiRoundItem
+} from './types';
 import { Navbar } from './components/Navbar';
 import { LoginForm } from './components/LoginForm';
 import { LivePlayer } from './components/LivePlayer';
+import { CardVisionPanel } from './components/CardVisionPanel';
 import { AdminDashboard } from './components/AdminDashboard';
-import { AlertTriangle, Clock, RefreshCw } from 'lucide-react';
+import { AlertTriangle, Columns, Square } from 'lucide-react';
+
+const RANK_VN_MAP: Record<string, string> = {
+  A: 'Át', '2': 'Hai', '3': 'Ba', '4': 'Bốn', '5': 'Năm',
+  '6': 'Sáu', '7': 'Bảy', '8': 'Tám', '9': 'Chín', '10': 'Mười',
+  J: 'Bồi', Q: 'Đầm', K: 'Già'
+};
+const RANK_REMOTE_MAP: Record<string, string> = {
+  A: '1', '2': '2', '3': '3', '4': '4', '5': '5',
+  '6': '6', '7': '7', '8': '8', '9': '9', '10': '10',
+  J: '11', Q: '12', K: '13'
+};
+const SUIT_INFO_MAP: Record<'S' | 'C' | 'D' | 'H', { symbol: string; vn: string; color: 'black' | 'red' }> = {
+  S: { symbol: '♠', vn: 'Bích', color: 'black' },
+  C: { symbol: '♣', vn: 'Chuồn', color: 'black' },
+  D: { symbol: '♦', vn: 'Rô', color: 'red' },
+  H: { symbol: '♥', vn: 'Cơ', color: 'red' }
+};
 
 export const App: React.FC = () => {
   const [token, setToken] = useState<string | null>(localStorage.getItem('token'));
@@ -24,6 +52,333 @@ export const App: React.FC = () => {
   const [viewerBlocked, setViewerBlocked] = useState<boolean>(false);
   const [isVideoFullscreen, setIsVideoFullscreen] = useState<boolean>(false);
   const [appMode, setAppMode] = useState<'mode1' | 'mode2'>('mode1');
+
+  // 🧠 Multi-Weight Card Vision AI & Split-Screen State
+  const [splitLayout, setSplitLayoutState] = useState<SplitLayoutMode>(() => {
+    try {
+      const saved = localStorage.getItem('server1_split_layout') as SplitLayoutMode | null;
+      if (saved === '60-40' || saved === '50-50' || saved === 'single') return saved;
+    } catch {}
+    return '60-40';
+  });
+  const setSplitLayout = (layout: SplitLayoutMode) => {
+    setSplitLayoutState(layout);
+    try { localStorage.setItem('server1_split_layout', layout); } catch {}
+  };
+
+  const [sniperEnabled, setSniperEnabled] = useState<boolean>(true);
+  const [aiStatus, setAiStatus] = useState<AiStatusInfo | null>(null);
+  const [aiLoading, setAiLoading] = useState<boolean>(false);
+  const [aiError, setAiError] = useState<string | null>(null);
+  const [aiQuality, setAiQuality] = useState<'ultra' | 'fast'>(() => {
+    try {
+      return localStorage.getItem('server1_ai_quality') === 'fast' ? 'fast' : 'ultra';
+    } catch {
+      return 'ultra';
+    }
+  });
+  const handleSetAiQuality = (q: 'ultra' | 'fast') => {
+    setAiQuality(q);
+    try { localStorage.setItem('server1_ai_quality', q); } catch {}
+  };
+  const [autoSendToApp, setAutoSendToApp] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('server1_ai_autosend');
+      return saved !== null ? saved === 'true' : true;
+    } catch {
+      return true;
+    }
+  });
+  const handleSetAutoSendToApp = (v: boolean) => {
+    setAutoSendToApp(v);
+    try { localStorage.setItem('server1_ai_autosend', String(v)); } catch {}
+  };
+
+  const [activeSnapshotFrames, setActiveSnapshotFrames] = useState<string[]>([]);
+  const [activeTimestamps, setActiveTimestamps] = useState<number[]>([]);
+  const [activeAiResult, setActiveAiResult] = useState<AiDetectResponse | null>(null);
+  const [roundItems, setRoundItems] = useState<AiRoundItem[]>([]);
+  const [selectedRoundItemId, setSelectedRoundItemId] = useState<string | null>(null);
+
+  const fetchAiStatus = useCallback(async (doWarmup = false) => {
+    if (!token) return;
+    try {
+      const res = await fetch('/api/ai/status', {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      if (res.ok) {
+        const data: AiStatusInfo = await res.json();
+        setAiStatus(data);
+        if (doWarmup && data.ready && data.loadedModels.length === 0) {
+          fetch('/api/ai/warmup', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${token}` }
+          })
+            .then((r) => r.json())
+            .then((w) => {
+              if (w?.status) setAiStatus(w.status);
+            })
+            .catch(() => {});
+        }
+      }
+    } catch {}
+  }, [token]);
+
+  useEffect(() => {
+    if (token && user && activeTab === 'viewer' && splitLayout !== 'single') {
+      fetchAiStatus(true);
+    }
+  }, [token, user, activeTab, splitLayout, fetchAiStatus]);
+
+  const emitSyncRoundToApp = useCallback((items: AiRoundItem[]) => {
+    if (!socket) return;
+    const targetRoom = currentRoomIdRef.current || user?.id || '';
+    socket.emit('live_remote_card', { action: 'CLEAR', roomId: targetRoom, source: 'WEB' });
+    items.forEach((it) => {
+      socket.emit('live_remote_card', {
+        cardValue: it.remoteCardValue,
+        action: 'ADD',
+        roomId: targetRoom,
+        source: 'WEB'
+      });
+    });
+  }, [socket, user?.id]);
+
+  const handleAiCapture = useCallback(async (payload: AiCapturePayload) => {
+    if (!token) return;
+    // Automatically open Split View if user captured while in 1-column mode
+    if (splitLayout === 'single') {
+      setSplitLayout('60-40');
+    }
+    setActiveSnapshotFrames(payload.frames);
+    setActiveTimestamps(payload.timestamps);
+    setAiError(null);
+    setAiLoading(true);
+
+    try {
+      const res = await fetch('/api/ai/detect-cards', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`
+        },
+        body: JSON.stringify({
+          frames: payload.frames,
+          timestamps: payload.timestamps,
+          mode: payload.mode,
+          quality: aiQuality,
+          autoRotate: payload.autoRotate
+        })
+      });
+
+      const data: AiDetectResponse = await res.json();
+      if (!res.ok || !data.ok) {
+        setAiError(data.error || 'Không thể nhận diện lá bài lúc này.');
+        setActiveAiResult(null);
+        fetchAiStatus(false);
+        return;
+      }
+
+      setActiveAiResult(data);
+      const primary = data.primaryCard;
+      if (primary) {
+        const shouldSend = autoSendToApp && !!socket;
+        if (shouldSend && socket) {
+          const targetRoom = currentRoomIdRef.current || user?.id || '';
+          socket.emit('live_remote_card', {
+            cardValue: primary.remoteCardValue,
+            action: 'ADD',
+            roomId: targetRoom,
+            source: 'WEB'
+          });
+        }
+        const newItem: AiRoundItem = {
+          id: `ai-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          code: primary.code,
+          displayShort: primary.displayShort,
+          vietnameseName: primary.vietnameseName,
+          suitColor: primary.suitColor,
+          remoteCardValue: primary.remoteCardValue,
+          confidence: primary.confidence,
+          votes: primary.votes,
+          totalModels: primary.totalModels,
+          sentToApp: shouldSend,
+          capturedAt: payload.capturedAt,
+          snapshotFrames: payload.frames,
+          bestFrameIndex: data.bestFrameIndex,
+          timestamps: payload.timestamps,
+          result: data
+        };
+        setRoundItems((prev) => [...prev, newItem]);
+        setSelectedRoundItemId(newItem.id);
+      }
+      fetchAiStatus(false);
+    } catch (err: any) {
+      setAiError(err?.message || 'Lỗi kết nối AI tới Server.');
+    } finally {
+      setAiLoading(false);
+    }
+  }, [token, splitLayout, aiQuality, autoSendToApp, socket, user?.id, fetchAiStatus]);
+
+  const handleSelectRoundItem = useCallback((item: AiRoundItem) => {
+    setSelectedRoundItemId(item.id);
+    if (item.snapshotFrames.length > 0) {
+      setActiveSnapshotFrames(item.snapshotFrames);
+      setActiveTimestamps(item.timestamps);
+    }
+    if (item.result) {
+      setActiveAiResult(item.result);
+    }
+  }, []);
+
+  const handleCorrectCard = useCallback((itemId: string, newRank: string, newSuit: 'S' | 'C' | 'D' | 'H') => {
+    const sInfo = SUIT_INFO_MAP[newSuit];
+    const code = `${newRank}${newSuit}`;
+    const displayShort = `${newRank}${sInfo.symbol}`;
+    const vietnameseName = `${RANK_VN_MAP[newRank] || newRank} ${sInfo.vn}`;
+    const remoteCardValue = RANK_REMOTE_MAP[newRank] || newRank;
+
+    setRoundItems((prev) => {
+      const updated = prev.map((it) => {
+        if (it.id !== itemId) return it;
+        const nextResult: AiDetectResponse | undefined = it.result
+          ? {
+              ...it.result,
+              primaryCard: it.result.primaryCard
+                ? {
+                    ...it.result.primaryCard,
+                    code,
+                    rank: newRank,
+                    suit: newSuit,
+                    suitSymbol: sInfo.symbol,
+                    suitColor: sInfo.color,
+                    displayShort,
+                    vietnameseName,
+                    remoteCardValue,
+                    confidence: 1.0
+                  }
+                : it.result.primaryCard
+            }
+          : undefined;
+        return {
+          ...it,
+          code,
+          displayShort,
+          vietnameseName,
+          suitColor: sInfo.color,
+          remoteCardValue,
+          confidence: 1.0,
+          sentToApp: autoSendToApp ? true : it.sentToApp,
+          result: nextResult
+        };
+      });
+      if (autoSendToApp) {
+        emitSyncRoundToApp(updated);
+      }
+      const edited = updated.find((u) => u.id === itemId);
+      if (edited?.result) setActiveAiResult(edited.result);
+      return updated;
+    });
+  }, [autoSendToApp, emitSyncRoundToApp]);
+
+  const handleRemoveRoundItem = useCallback((itemId: string) => {
+    setRoundItems((prev) => {
+      const next = prev.filter((it) => it.id !== itemId);
+      if (autoSendToApp) {
+        emitSyncRoundToApp(next);
+      }
+      return next;
+    });
+  }, [autoSendToApp, emitSyncRoundToApp]);
+
+  const handleUndoLastCard = useCallback(() => {
+    setRoundItems((prev) => {
+      if (prev.length === 0) return prev;
+      const next = prev.slice(0, -1);
+      if (autoSendToApp && socket) {
+        const targetRoom = currentRoomIdRef.current || user?.id || '';
+        socket.emit('live_remote_card', { action: 'DELETE', roomId: targetRoom, source: 'WEB' });
+      }
+      return next;
+    });
+  }, [autoSendToApp, socket, user?.id]);
+
+  const handleAddHiddenCard = useCallback(() => {
+    const shouldSend = autoSendToApp && !!socket;
+    if (shouldSend && socket) {
+      const targetRoom = currentRoomIdRef.current || user?.id || '';
+      socket.emit('live_remote_card', {
+        cardValue: '__hidden__',
+        action: 'ADD',
+        roomId: targetRoom,
+        source: 'WEB'
+      });
+    }
+    const hiddenItem: AiRoundItem = {
+      id: `ai-hid-${Date.now()}`,
+      code: 'HIDDEN',
+      displayShort: '?',
+      vietnameseName: 'Bài Ẩn (0)',
+      suitColor: 'hidden',
+      remoteCardValue: '__hidden__',
+      confidence: 1.0,
+      votes: 3,
+      totalModels: 3,
+      sentToApp: shouldSend,
+      capturedAt: Date.now(),
+      snapshotFrames: [],
+      bestFrameIndex: 0,
+      timestamps: [0]
+    };
+    setRoundItems((prev) => [...prev, hiddenItem]);
+    setSelectedRoundItemId(hiddenItem.id);
+  }, [autoSendToApp, socket, user?.id]);
+
+  const handleAddDetectedCard = useCallback((card: AiDetectedCard) => {
+    const shouldSend = autoSendToApp && !!socket;
+    if (shouldSend && socket) {
+      const targetRoom = currentRoomIdRef.current || user?.id || '';
+      socket.emit('live_remote_card', {
+        cardValue: card.remoteCardValue,
+        action: 'ADD',
+        roomId: targetRoom,
+        source: 'WEB'
+      });
+    }
+    const newItem: AiRoundItem = {
+      id: `ai-extra-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      code: card.code,
+      displayShort: card.displayShort,
+      vietnameseName: card.vietnameseName,
+      suitColor: card.suitColor,
+      remoteCardValue: card.remoteCardValue,
+      confidence: card.confidence,
+      votes: card.votes,
+      totalModels: card.totalModels,
+      sentToApp: shouldSend,
+      capturedAt: Date.now(),
+      snapshotFrames: activeSnapshotFrames,
+      bestFrameIndex: activeAiResult?.bestFrameIndex ?? 0,
+      timestamps: activeTimestamps,
+      result: activeAiResult || undefined
+    };
+    setRoundItems((prev) => [...prev, newItem]);
+    setSelectedRoundItemId(newItem.id);
+  }, [autoSendToApp, socket, user?.id, activeSnapshotFrames, activeAiResult, activeTimestamps]);
+
+  const handleResendAllToApp = useCallback(() => {
+    emitSyncRoundToApp(roundItems);
+    setRoundItems((prev) => prev.map((it) => ({ ...it, sentToApp: true })));
+  }, [emitSyncRoundToApp, roundItems]);
+
+  const handleClearRound = useCallback(() => {
+    setRoundItems([]);
+    setSelectedRoundItemId(null);
+    if (socket) {
+      const targetRoom = currentRoomIdRef.current || user?.id || '';
+      socket.emit('live_remote_card', { action: 'CLEAR', roomId: targetRoom, source: 'WEB' });
+    }
+  }, [socket, user?.id]);
 
   const handleSetAppMode = (mode: 'mode1' | 'mode2') => {
     setAppMode(mode);
@@ -81,6 +436,8 @@ export const App: React.FC = () => {
     newSocket.on('round_finished', (data) => {
       if (data?.roomId && currentRoomIdRef.current && data.roomId !== currentRoomIdRef.current) return;
       setFinishRoundTrigger((prev) => prev + 1);
+      setRoundItems([]);
+      setSelectedRoundItemId(null);
       const targetRoom = data?.roomId || currentRoomIdRef.current;
       // Tự động kiểm tra luồng live hiện tại thay vì ép về null
       fetch(`/api/stream/active?roomId=${encodeURIComponent(targetRoom || '')}`, {
@@ -240,7 +597,10 @@ export const App: React.FC = () => {
     const targetRoom = currentRoomIdRef.current || currentRoomId;
     if (socket) {
       socket.emit('finish_round', { roomId: targetRoom });
+      socket.emit('live_remote_card', { action: 'CLEAR', roomId: targetRoom, source: 'WEB' });
     }
+    setRoundItems([]);
+    setSelectedRoundItemId(null);
     setFinishRoundTrigger((prev) => prev + 1);
     // Kiểm tra ngay luồng Live từ server
     fetch(`/api/stream/active?roomId=${encodeURIComponent(targetRoom)}`)
@@ -317,9 +677,11 @@ export const App: React.FC = () => {
         setActiveTab={setActiveTab}
         appMode={appMode}
         setAppMode={handleSetAppMode}
+        splitLayout={splitLayout}
+        setSplitLayout={setSplitLayout}
       />
 
-      <main className="flex-1 max-w-[1700px] w-full mx-auto p-2 sm:p-3.5 space-y-2.5">
+      <main className="flex-1 max-w-[1860px] w-full mx-auto p-2 sm:p-3 space-y-2.5">
         {user.role === 'ADMIN' && activeTab === 'admin' ? (
           <AdminDashboard
             users={allUsers}
@@ -377,17 +739,101 @@ export const App: React.FC = () => {
               </div>
             )}
 
-            {/* Trình phát Video Full HD 120fps Chuyên nghiệp */}
-            <div className="w-full space-y-2.5">
-              <LivePlayer
-                stream={activeStream}
-                socket={socket}
-                roomId={currentRoomId}
-                roomName={activeRoomName}
-                onFinishRound={handleFinishRound}
-                finishRoundTrigger={finishRoundTrigger}
-                onFullscreenChange={setIsVideoFullscreen}
-              />
+            {/* Nút chuyển nhanh Chia 2 AI trên màn hình vừa/nhỏ */}
+            <div className="flex lg:hidden items-center justify-end gap-1.5">
+              <button
+                type="button"
+                onClick={() => setSplitLayout(splitLayout === 'single' ? '60-40' : 'single')}
+                className={`px-2.5 py-1 rounded-lg text-xs font-bold border flex items-center gap-1 ${
+                  splitLayout !== 'single'
+                    ? 'bg-emerald-600 text-white border-emerald-400'
+                    : 'bg-slate-800 text-slate-300 border-white/10'
+                }`}
+              >
+                {splitLayout !== 'single' ? <Columns className="w-3.5 h-3.5" /> : <Square className="w-3.5 h-3.5" />}
+                <span>{splitLayout !== 'single' ? 'Đang bật Khung AI' : 'Mở Khung AI Nhận Diện'}</span>
+              </button>
+            </div>
+
+            {/* Trình phát Video Full HD 120fps + Bảng AI Nhận Diện Đa Trọng Số (Chia 2 màn hình trên PC/Laptop) */}
+            <div
+              className={
+                splitLayout === 'single' || isVideoFullscreen
+                  ? 'w-full space-y-2.5'
+                  : splitLayout === '50-50'
+                    ? 'grid grid-cols-1 lg:grid-cols-12 gap-3 items-start'
+                    : 'grid grid-cols-1 lg:grid-cols-12 gap-3 items-start'
+              }
+            >
+              <div
+                className={
+                  splitLayout === 'single' || isVideoFullscreen
+                    ? 'w-full'
+                    : splitLayout === '50-50'
+                      ? 'lg:col-span-6 min-w-0'
+                      : 'lg:col-span-7 xl:col-span-7 min-w-0'
+                }
+              >
+                <LivePlayer
+                  stream={activeStream}
+                  socket={socket}
+                  roomId={currentRoomId}
+                  roomName={activeRoomName}
+                  onFinishRound={handleFinishRound}
+                  finishRoundTrigger={finishRoundTrigger}
+                  onFullscreenChange={setIsVideoFullscreen}
+                  sniperEnabled={splitLayout !== 'single' && sniperEnabled}
+                  onToggleSniper={() => {
+                    if (splitLayout === 'single') {
+                      setSplitLayout('60-40');
+                      setSniperEnabled(true);
+                    } else {
+                      setSniperEnabled((v) => !v);
+                    }
+                  }}
+                  aiBusy={aiLoading}
+                  onAiCapture={handleAiCapture}
+                  isSplitView={splitLayout !== 'single'}
+                />
+              </div>
+
+              {splitLayout !== 'single' && !isVideoFullscreen && (
+                <div
+                  className={
+                    splitLayout === '50-50'
+                      ? 'lg:col-span-6 min-w-0'
+                      : 'lg:col-span-5 xl:col-span-5 min-w-0'
+                  }
+                >
+                  <CardVisionPanel
+                    aiStatus={aiStatus}
+                    aiLoading={aiLoading}
+                    aiError={aiError}
+                    aiQuality={aiQuality}
+                    setAiQuality={handleSetAiQuality}
+                    autoSendToApp={autoSendToApp}
+                    setAutoSendToApp={handleSetAutoSendToApp}
+                    sniperEnabled={sniperEnabled}
+                    onToggleSniper={() => setSniperEnabled((v) => !v)}
+                    activeSnapshotFrames={activeSnapshotFrames}
+                    activeTimestamps={activeTimestamps}
+                    activeResult={activeAiResult}
+                    roundItems={roundItems}
+                    selectedRoundItemId={selectedRoundItemId}
+                    onSelectRoundItem={handleSelectRoundItem}
+                    onCorrectCard={handleCorrectCard}
+                    onRemoveRoundItem={handleRemoveRoundItem}
+                    onUndoLastCard={handleUndoLastCard}
+                    onAddHiddenCard={handleAddHiddenCard}
+                    onAddDetectedCard={handleAddDetectedCard}
+                    onResendAllToApp={handleResendAllToApp}
+                    onClearRound={handleClearRound}
+                    onManualUploadCapture={handleAiCapture}
+                    onRefreshStatus={() => fetchAiStatus(true)}
+                    roomName={activeRoomName}
+                  />
+                </div>
+              )}
             </div>
           </div>
         )}

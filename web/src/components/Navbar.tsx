@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
-import { User } from '../types';
-import { Radio, Shield, LogOut, Calendar, Eye, Key, X, Smartphone, Wifi } from 'lucide-react';
+import { User, SplitLayoutMode } from '../types';
+import { Radio, Shield, LogOut, Calendar, Eye, Key, X, Smartphone, Wifi, Columns, Square } from 'lucide-react';
 import { IosInstallModal } from './IosInstallModal';
 
 interface NavbarProps {
@@ -10,6 +10,8 @@ interface NavbarProps {
   setActiveTab: (tab: 'viewer' | 'admin') => void;
   appMode?: 'mode1' | 'mode2';
   setAppMode?: (mode: 'mode1' | 'mode2') => void;
+  splitLayout?: SplitLayoutMode;
+  setSplitLayout?: (layout: SplitLayoutMode) => void;
 }
 
 export const Navbar: React.FC<NavbarProps> = ({
@@ -18,7 +20,9 @@ export const Navbar: React.FC<NavbarProps> = ({
   activeTab,
   setActiveTab,
   appMode = 'mode2',
-  setAppMode
+  setAppMode,
+  splitLayout = '60-40',
+  setSplitLayout
 }) => {
   const [showChangePw, setShowChangePw] = useState(false);
   const [currentPw, setCurrentPw] = useState('');
@@ -126,6 +130,50 @@ export const Navbar: React.FC<NavbarProps> = ({
 
             {/* User Info & Actions */}
             <div className="flex items-center space-x-2 sm:space-x-3">
+              {/* Bộ chuyển bố cục Chia 2 Màn Hình AI (PC / Laptop) */}
+              {activeTab === 'viewer' && setSplitLayout && (
+                <div className="hidden lg:inline-flex items-center bg-slate-900/90 border border-emerald-500/30 rounded-xl p-0.5 text-[11px] font-bold">
+                  <button
+                    type="button"
+                    onClick={() => setSplitLayout('60-40')}
+                    className={`px-2 py-1 rounded-lg flex items-center gap-1 transition-all ${
+                      splitLayout === '60-40'
+                        ? 'bg-emerald-600 text-white shadow'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                    title="Chia đôi màn hình: 60% Video + 40% AI Nhận diện lá bài"
+                  >
+                    <Columns className="w-3.5 h-3.5" />
+                    <span>AI 60/40</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSplitLayout('50-50')}
+                    className={`px-2 py-1 rounded-lg transition-all ${
+                      splitLayout === '50-50'
+                        ? 'bg-emerald-600 text-white shadow'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                    title="Chia đôi màn hình cân bằng 50/50"
+                  >
+                    50/50
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSplitLayout('single')}
+                    className={`px-2 py-1 rounded-lg flex items-center gap-1 transition-all ${
+                      splitLayout === 'single'
+                        ? 'bg-slate-700 text-white shadow'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                    title="Ẩn bảng AI, chỉ xem Video 1 cột lớn"
+                  >
+                    <Square className="w-3 h-3" />
+                    <span>1 Cột</span>
+                  </button>
+                </div>
+              )}
+
               <div className="hidden sm:flex flex-col items-end text-xs">
                 <div className="flex items-center space-x-1.5">
                   <span className="font-bold text-slate-200">{user.username}</span>
