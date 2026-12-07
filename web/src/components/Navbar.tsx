@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { User, SplitLayoutMode } from '../types';
-import { Radio, Shield, LogOut, Calendar, Eye, Key, X, Smartphone, Wifi, Columns, Square } from 'lucide-react';
+import { Radio, Shield, LogOut, Calendar, Eye, Key, X, Smartphone, Wifi, Columns, Square, FlaskConical, Lock } from 'lucide-react';
 import { IosInstallModal } from './IosInstallModal';
 
 interface NavbarProps {
@@ -12,6 +12,9 @@ interface NavbarProps {
   setAppMode?: (mode: 'mode1' | 'mode2') => void;
   splitLayout?: SplitLayoutMode;
   setSplitLayout?: (layout: SplitLayoutMode) => void;
+  isAiLabUnlocked?: boolean;
+  onUnlockAiLab?: (password: string) => Promise<{ ok: boolean; error?: string }>;
+  onLockAiLab?: () => void;
 }
 
 export const Navbar: React.FC<NavbarProps> = ({
@@ -22,8 +25,15 @@ export const Navbar: React.FC<NavbarProps> = ({
   appMode = 'mode2',
   setAppMode,
   splitLayout = '60-40',
-  setSplitLayout
+  setSplitLayout,
+  isAiLabUnlocked = false,
+  onUnlockAiLab,
+  onLockAiLab
 }) => {
+  const [showAiUnlock, setShowAiUnlock] = useState(false);
+  const [aiPass, setAiPass] = useState('');
+  const [aiPassErr, setAiPassErr] = useState<string | null>(null);
+  const [aiUnlocking, setAiUnlocking] = useState(false);
   const [showChangePw, setShowChangePw] = useState(false);
   const [currentPw, setCurrentPw] = useState('');
   const [newPw, setNewPw] = useState('');
@@ -130,47 +140,79 @@ export const Navbar: React.FC<NavbarProps> = ({
 
             {/* User Info & Actions */}
             <div className="flex items-center space-x-2 sm:space-x-3">
-              {/* Bộ chuyển bố cục Chia 2 Màn Hình AI (PC / Laptop) */}
-              {activeTab === 'viewer' && setSplitLayout && (
-                <div className="hidden lg:inline-flex items-center bg-slate-900/90 border border-emerald-500/30 rounded-xl p-0.5 text-[11px] font-bold">
-                  <button
-                    type="button"
-                    onClick={() => setSplitLayout('60-40')}
-                    className={`px-2 py-1 rounded-lg flex items-center gap-1 transition-all ${
-                      splitLayout === '60-40'
-                        ? 'bg-emerald-600 text-white shadow'
-                        : 'text-slate-400 hover:text-white'
-                    }`}
-                    title="Chia đôi màn hình: 60% Video + 40% AI Nhận diện lá bài"
-                  >
-                    <Columns className="w-3.5 h-3.5" />
-                    <span>AI 60/40</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setSplitLayout('50-50')}
-                    className={`px-2 py-1 rounded-lg transition-all ${
-                      splitLayout === '50-50'
-                        ? 'bg-emerald-600 text-white shadow'
-                        : 'text-slate-400 hover:text-white'
-                    }`}
-                    title="Chia đôi màn hình cân bằng 50/50"
-                  >
-                    50/50
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setSplitLayout('single')}
-                    className={`px-2 py-1 rounded-lg flex items-center gap-1 transition-all ${
-                      splitLayout === 'single'
-                        ? 'bg-slate-700 text-white shadow'
-                        : 'text-slate-400 hover:text-white'
-                    }`}
-                    title="Ẩn bảng AI, chỉ xem Video 1 cột lớn"
-                  >
-                    <Square className="w-3 h-3" />
-                    <span>1 Cột</span>
-                  </button>
+              {/* Chế độ Thử nghiệm AI (chỉ hiện AI khi đã nhập đúng mật khẩu) */}
+              {activeTab === 'viewer' && onUnlockAiLab && !isAiLabUnlocked && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAiPass('');
+                    setAiPassErr(null);
+                    setShowAiUnlock(true);
+                  }}
+                  className="px-2.5 py-1.5 rounded-xl bg-slate-800/90 hover:bg-emerald-600/25 text-slate-300 hover:text-emerald-300 border border-white/10 hover:border-emerald-500/40 text-xs font-bold flex items-center gap-1.5 transition-all active:scale-95"
+                  title="Mở Chế độ Thử nghiệm AI (yêu cầu mật khẩu)"
+                >
+                  <FlaskConical className="w-3.5 h-3.5 text-emerald-400" />
+                  <span className="hidden sm:inline">Thử nghiệm</span>
+                </button>
+              )}
+
+              {/* Bộ chuyển bố cục Chia 2 Màn Hình AI + Nút Thoát AI (chỉ hiện khi đã mở khóa) */}
+              {activeTab === 'viewer' && isAiLabUnlocked && (
+                <div className="flex items-center gap-1.5">
+                  {setSplitLayout && (
+                    <div className="hidden lg:inline-flex items-center bg-slate-900/90 border border-emerald-500/30 rounded-xl p-0.5 text-[11px] font-bold">
+                      <button
+                        type="button"
+                        onClick={() => setSplitLayout('60-40')}
+                        className={`px-2 py-1 rounded-lg flex items-center gap-1 transition-all ${
+                          splitLayout === '60-40'
+                            ? 'bg-emerald-600 text-white shadow'
+                            : 'text-slate-400 hover:text-white'
+                        }`}
+                        title="Chia đôi màn hình: 60% Video + 40% AI Nhận diện lá bài"
+                      >
+                        <Columns className="w-3.5 h-3.5" />
+                        <span>AI 60/40</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSplitLayout('50-50')}
+                        className={`px-2 py-1 rounded-lg transition-all ${
+                          splitLayout === '50-50'
+                            ? 'bg-emerald-600 text-white shadow'
+                            : 'text-slate-400 hover:text-white'
+                        }`}
+                        title="Chia đôi màn hình cân bằng 50/50"
+                      >
+                        50/50
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSplitLayout('single')}
+                        className={`px-2 py-1 rounded-lg flex items-center gap-1 transition-all ${
+                          splitLayout === 'single'
+                            ? 'bg-slate-700 text-white shadow'
+                            : 'text-slate-400 hover:text-white'
+                        }`}
+                        title="Ẩn bảng AI, chỉ xem Video 1 cột lớn"
+                      >
+                        <Square className="w-3 h-3" />
+                        <span>1 Cột</span>
+                      </button>
+                    </div>
+                  )}
+                  {onLockAiLab && (
+                    <button
+                      type="button"
+                      onClick={onLockAiLab}
+                      className="px-2 py-1.5 rounded-xl bg-emerald-600/20 hover:bg-red-600/25 text-emerald-300 hover:text-red-300 border border-emerald-500/40 hover:border-red-500/40 text-[11px] font-bold flex items-center gap-1 transition-all active:scale-95"
+                      title="Thoát và khóa lại Chế độ Thử nghiệm AI"
+                    >
+                      <Lock className="w-3.5 h-3.5" />
+                      <span className="hidden sm:inline">Thoát AI</span>
+                    </button>
+                  )}
                 </div>
               )}
 
@@ -309,6 +351,87 @@ export const Navbar: React.FC<NavbarProps> = ({
                   className="px-4 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white font-bold text-xs sm:text-sm shadow-lg shadow-sky-600/30 transition-all"
                 >
                   {pwLoading ? 'Đang lưu...' : 'Xác nhận'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Mở khóa Chế độ Thử nghiệm AI */}
+      {showAiUnlock && onUnlockAiLab && (
+        <div
+          className="fixed inset-0 bg-slate-950/85 backdrop-blur-md flex items-center justify-center p-3 sm:p-4 z-50"
+          onClick={() => setShowAiUnlock(false)}
+        >
+          <div
+            className="glass-panel max-w-sm w-full p-4 sm:p-5 rounded-2xl border border-emerald-500/40 space-y-3 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold text-white flex items-center gap-2">
+                <FlaskConical className="w-5 h-5 text-emerald-400" />
+                Chế Độ Thử Nghiệm AI
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowAiUnlock(false)}
+                className="text-slate-400 hover:text-white p-1"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-400">
+              Nhập mật khẩu quản trị để kích hoạt chế độ chia đôi màn hình &amp; AI nhận diện lá bài 3 trọng số.
+            </p>
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!aiPass) return;
+                setAiUnlocking(true);
+                setAiPassErr(null);
+                try {
+                  const res = await onUnlockAiLab(aiPass);
+                  if (res.ok) {
+                    setShowAiUnlock(false);
+                    setAiPass('');
+                  } else {
+                    setAiPassErr(res.error || 'Mật khẩu không chính xác.');
+                  }
+                } finally {
+                  setAiUnlocking(false);
+                }
+              }}
+              className="space-y-2.5"
+            >
+              <input
+                type="password"
+                required
+                autoFocus
+                value={aiPass}
+                onChange={(e) => setAiPass(e.target.value)}
+                placeholder="Nhập mật khẩu chế độ thử nghiệm..."
+                className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-white/15 text-white font-mono text-xs sm:text-sm focus:border-emerald-500 outline-none"
+              />
+              {aiPassErr && (
+                <p className="text-xs font-medium px-2.5 py-1.5 rounded-lg bg-red-500/20 text-red-300 border border-red-500/30">
+                  {aiPassErr}
+                </p>
+              )}
+              <div className="flex items-center justify-end space-x-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setShowAiUnlock(false)}
+                  className="px-3.5 py-1.5 rounded-xl bg-slate-800 text-slate-300 hover:bg-slate-700 text-xs font-semibold transition-all"
+                >
+                  Hủy
+                </button>
+                <button
+                  type="submit"
+                  disabled={aiUnlocking || !aiPass}
+                  className="px-4 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold text-xs shadow-lg shadow-emerald-600/30 transition-all"
+                >
+                  {aiUnlocking ? 'Đang xác thực...' : 'Mở khóa AI'}
                 </button>
               </div>
             </form>

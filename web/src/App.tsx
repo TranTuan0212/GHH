@@ -53,6 +53,16 @@ export const App: React.FC = () => {
   const [isVideoFullscreen, setIsVideoFullscreen] = useState<boolean>(false);
   const [appMode, setAppMode] = useState<'mode1' | 'mode2'>('mode1');
 
+  // 🧪 Chế độ Thử nghiệm AI (ẩn hoàn toàn AI cho tới khi nhập đúng mật khẩu ở Backend)
+  const [aiLabToken, setAiLabToken] = useState<string | null>(() => {
+    try {
+      return sessionStorage.getItem('server1_ai_lab_token');
+    } catch {
+      return null;
+    }
+  });
+  const isAiLabUnlocked = Boolean(aiLabToken);
+
   // 🧠 Multi-Weight Card Vision AI & Split-Screen State
   const [splitLayout, setSplitLayoutState] = useState<SplitLayoutMode>(() => {
     try {
@@ -65,6 +75,7 @@ export const App: React.FC = () => {
     setSplitLayoutState(layout);
     try { localStorage.setItem('server1_split_layout', layout); } catch {}
   };
+  const effectiveSplitLayout: SplitLayoutMode = isAiLabUnlocked ? splitLayout : 'single';
 
   const [sniperEnabled, setSniperEnabled] = useState<boolean>(true);
   const [aiStatus, setAiStatus] = useState<AiStatusInfo | null>(null);
@@ -100,21 +111,69 @@ export const App: React.FC = () => {
   const [roundItems, setRoundItems] = useState<AiRoundItem[]>([]);
   const [selectedRoundItemId, setSelectedRoundItemId] = useState<string | null>(null);
 
+  const handleLockAiLab = useCallback(() => {
+    try { sessionStorage.removeItem('server1_ai_lab_token'); } catch {}
+    setAiLabToken(null);
+    setAiStatus(null);
+    setAiError(null);
+    setActiveAiResult(null);
+    setActiveSnapshotFrames([]);
+    setActiveTimestamps([]);
+    setRoundItems([]);
+    setSelectedRoundItemId(null);
+  }, []);
+
+  const handleUnlockAiLab = useCallback(async (password: string): Promise<{ ok: boolean; error?: string }> => {
+    if (!token) return { ok: false, error: 'Chưa đăng nhập.' };
+    try {
+      const res = await fetch('/api/ai/unlock', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`
+        },
+        body: JSON.stringify({ password })
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.ok || !data?.aiLabToken) {
+        return { ok: false, error: data?.error || 'Mật khẩu không chính xác.' };
+      }
+      try { sessionStorage.setItem('server1_ai_lab_token', data.aiLabToken); } catch {}
+      setAiLabToken(data.aiLabToken);
+      setSplitLayoutState('60-40');
+      setSniperEnabled(true);
+      setAiError(null);
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Không thể kết nối tới Server để xác thực.' };
+    }
+  }, [token]);
+
   const fetchAiStatus = useCallback(async (doWarmup = false) => {
-    if (!token) return;
+    if (!token || !aiLabToken) return;
     try {
       const res = await fetch('/api/ai/status', {
-        headers: { Authorization: `Bearer ${token}` }
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'X-AI-Lab-Token': aiLabToken
+        }
       });
+      if (res.status === 403) {
+        handleLockAiLab();
+        return;
+      }
       if (res.ok) {
         const data: AiStatusInfo = await res.json();
         setAiStatus(data);
         if (doWarmup && data.ready && data.loadedModels.length === 0) {
           fetch('/api/ai/warmup', {
             method: 'POST',
-            headers: { Authorization: `Bearer ${token}` }
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'X-AI-Lab-Token': aiLabToken
+            }
           })
-            .then((r) => r.json())
+            .then((r) => (r.status === 403 ? (handleLockAiLab(), null) : r.json()))
             .then((w) => {
               if (w?.status) setAiStatus(w.status);
             })
@@ -122,13 +181,13 @@ export const App: React.FC = () => {
         }
       }
     } catch {}
-  }, [token]);
+  }, [token, aiLabToken, handleLockAiLab]);
 
   useEffect(() => {
-    if (token && user && activeTab === 'viewer' && splitLayout !== 'single') {
+    if (token && user && isAiLabUnlocked && activeTab === 'viewer' && splitLayout !== 'single') {
       fetchAiStatus(true);
     }
-  }, [token, user, activeTab, splitLayout, fetchAiStatus]);
+  }, [token, user, isAiLabUnlocked, activeTab, splitLayout, fetchAiStatus]);
 
   const emitSyncRoundToApp = useCallback((items: AiRoundItem[]) => {
     if (!socket) return;
@@ -145,7 +204,7 @@ export const App: React.FC = () => {
   }, [socket, user?.id]);
 
   const handleAiCapture = useCallback(async (payload: AiCapturePayload) => {
-    if (!token) return;
+    if (!token || !aiLabToken) return;
     // Automatically open Split View if user captured while in 1-column mode
     if (splitLayout === 'single') {
       setSplitLayout('60-40');
@@ -160,7 +219,8 @@ export const App: React.FC = () => {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`
+          Authorization: `Bearer ${token}`,
+          'X-AI-Lab-Token': aiLabToken
         },
         body: JSON.stringify({
           frames: payload.frames,
@@ -170,6 +230,11 @@ export const App: React.FC = () => {
           autoRotate: payload.autoRotate
         })
       });
+
+      if (res.status === 403) {
+        handleLockAiLab();
+        return;
+      }
 
       const data: AiDetectResponse = await res.json();
       if (!res.ok || !data.ok) {
@@ -218,7 +283,7 @@ export const App: React.FC = () => {
     } finally {
       setAiLoading(false);
     }
-  }, [token, splitLayout, aiQuality, autoSendToApp, socket, user?.id, fetchAiStatus]);
+  }, [token, aiLabToken, splitLayout, aiQuality, autoSendToApp, socket, user?.id, fetchAiStatus, handleLockAiLab]);
 
   const handleSelectRoundItem = useCallback((item: AiRoundItem) => {
     setSelectedRoundItemId(item.id);
@@ -588,6 +653,7 @@ export const App: React.FC = () => {
 
   const handleLogout = () => {
     localStorage.removeItem('token');
+    handleLockAiLab();
     setToken(null);
     setUser(null);
   };
@@ -679,9 +745,12 @@ export const App: React.FC = () => {
         setAppMode={handleSetAppMode}
         splitLayout={splitLayout}
         setSplitLayout={setSplitLayout}
+        isAiLabUnlocked={isAiLabUnlocked}
+        onUnlockAiLab={handleUnlockAiLab}
+        onLockAiLab={handleLockAiLab}
       />
 
-      <main className="flex-1 max-w-[1860px] w-full mx-auto p-2 sm:p-3 space-y-2.5">
+      <main className={`flex-1 w-full mx-auto p-2 sm:p-3 space-y-2.5 ${isAiLabUnlocked ? 'max-w-[1860px]' : 'max-w-[1700px]'}`}>
         {user.role === 'ADMIN' && activeTab === 'admin' ? (
           <AdminDashboard
             users={allUsers}
@@ -739,37 +808,37 @@ export const App: React.FC = () => {
               </div>
             )}
 
-            {/* Nút chuyển nhanh Chia 2 AI trên màn hình vừa/nhỏ */}
-            <div className="flex lg:hidden items-center justify-end gap-1.5">
-              <button
-                type="button"
-                onClick={() => setSplitLayout(splitLayout === 'single' ? '60-40' : 'single')}
-                className={`px-2.5 py-1 rounded-lg text-xs font-bold border flex items-center gap-1 ${
-                  splitLayout !== 'single'
-                    ? 'bg-emerald-600 text-white border-emerald-400'
-                    : 'bg-slate-800 text-slate-300 border-white/10'
-                }`}
-              >
-                {splitLayout !== 'single' ? <Columns className="w-3.5 h-3.5" /> : <Square className="w-3.5 h-3.5" />}
-                <span>{splitLayout !== 'single' ? 'Đang bật Khung AI' : 'Mở Khung AI Nhận Diện'}</span>
-              </button>
-            </div>
+            {/* Nút chuyển nhanh Chia 2 AI trên màn hình vừa/nhỏ (chỉ hiện khi đã mở khóa Thử nghiệm AI) */}
+            {isAiLabUnlocked && (
+              <div className="flex lg:hidden items-center justify-end gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setSplitLayout(splitLayout === 'single' ? '60-40' : 'single')}
+                  className={`px-2.5 py-1 rounded-lg text-xs font-bold border flex items-center gap-1 ${
+                    splitLayout !== 'single'
+                      ? 'bg-emerald-600 text-white border-emerald-400'
+                      : 'bg-slate-800 text-slate-300 border-white/10'
+                  }`}
+                >
+                  {splitLayout !== 'single' ? <Columns className="w-3.5 h-3.5" /> : <Square className="w-3.5 h-3.5" />}
+                  <span>{splitLayout !== 'single' ? 'Đang bật Khung AI' : 'Mở Khung AI Nhận Diện'}</span>
+                </button>
+              </div>
+            )}
 
-            {/* Trình phát Video Full HD 120fps + Bảng AI Nhận Diện Đa Trọng Số (Chia 2 màn hình trên PC/Laptop) */}
+            {/* Trình phát Video Full HD 120fps (+ Bảng AI Nhận Diện Đa Trọng Số khi đã mở Chế độ Thử nghiệm) */}
             <div
               className={
-                splitLayout === 'single' || isVideoFullscreen
+                effectiveSplitLayout === 'single' || isVideoFullscreen
                   ? 'w-full space-y-2.5'
-                  : splitLayout === '50-50'
-                    ? 'grid grid-cols-1 lg:grid-cols-12 gap-3 items-start'
-                    : 'grid grid-cols-1 lg:grid-cols-12 gap-3 items-start'
+                  : 'grid grid-cols-1 lg:grid-cols-12 gap-3 items-start'
               }
             >
               <div
                 className={
-                  splitLayout === 'single' || isVideoFullscreen
+                  effectiveSplitLayout === 'single' || isVideoFullscreen
                     ? 'w-full'
-                    : splitLayout === '50-50'
+                    : effectiveSplitLayout === '50-50'
                       ? 'lg:col-span-6 min-w-0'
                       : 'lg:col-span-7 xl:col-span-7 min-w-0'
                 }
@@ -782,25 +851,25 @@ export const App: React.FC = () => {
                   onFinishRound={handleFinishRound}
                   finishRoundTrigger={finishRoundTrigger}
                   onFullscreenChange={setIsVideoFullscreen}
-                  sniperEnabled={splitLayout !== 'single' && sniperEnabled}
-                  onToggleSniper={() => {
+                  sniperEnabled={isAiLabUnlocked && effectiveSplitLayout !== 'single' && sniperEnabled}
+                  onToggleSniper={isAiLabUnlocked ? () => {
                     if (splitLayout === 'single') {
                       setSplitLayout('60-40');
                       setSniperEnabled(true);
                     } else {
                       setSniperEnabled((v) => !v);
                     }
-                  }}
+                  } : undefined}
                   aiBusy={aiLoading}
-                  onAiCapture={handleAiCapture}
-                  isSplitView={splitLayout !== 'single'}
+                  onAiCapture={isAiLabUnlocked ? handleAiCapture : undefined}
+                  isSplitView={effectiveSplitLayout !== 'single'}
                 />
               </div>
 
-              {splitLayout !== 'single' && !isVideoFullscreen && (
+              {isAiLabUnlocked && effectiveSplitLayout !== 'single' && !isVideoFullscreen && (
                 <div
                   className={
-                    splitLayout === '50-50'
+                    effectiveSplitLayout === '50-50'
                       ? 'lg:col-span-6 min-w-0'
                       : 'lg:col-span-5 xl:col-span-5 min-w-0'
                   }
