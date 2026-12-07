@@ -299,15 +299,26 @@ class CardVisionAIService {
         if (rotateCW !== 0) {
             pipe = pipe.rotate(rotateCW);
         }
+        if (options.enhance) {
+            pipe = pipe.normalize().sharpen({ sigma: 1.4, m1: 1.0, m2: 2.0 });
+        }
         const workBuf = await pipe.png({ compressionLevel: 1 }).toBuffer();
         const meta = await this.sharp(workBuf).metadata();
         const srcW = meta.width || 640;
         const srcH = meta.height || 640;
-        // Sample average border/image color for natural padding (prevents artificial grey edge boxes)
-        const stats = await this.sharp(workBuf).stats();
-        const fillR = Math.round(stats.channels[0]?.mean ?? 40);
-        const fillG = Math.round(stats.channels[1]?.mean ?? 65);
-        const fillB = Math.round(stats.channels[2]?.mean ?? 45);
+        // Sample average image color for natural padding, or use explicit felt background for close-up shrink rescue
+        let fillR = 40, fillG = 65, fillB = 45;
+        if (options.padBg) {
+            fillR = options.padBg.r;
+            fillG = options.padBg.g;
+            fillB = options.padBg.b;
+        }
+        else {
+            const stats = await this.sharp(workBuf).stats();
+            fillR = Math.round(stats.channels[0]?.mean ?? 40);
+            fillG = Math.round(stats.channels[1]?.mean ?? 65);
+            fillB = Math.round(stats.channels[2]?.mean ?? 45);
+        }
         let scale = Math.min(maxFit / srcW, maxFit / srcH);
         if (!options.allowUpscale) {
             scale = Math.min(1.0, scale);
@@ -481,8 +492,8 @@ class CardVisionAIService {
             const pipBoost = distinctPips.length >= 2 ? 1.025 : 1.0;
             // Blend cleanly without saturating to 100%; cap at 0.99
             const calibrated = Math.min(0.99, Math.max(baseEnsemble * consensusBoost * frameBoost * pipBoost, rawMaxConf * (votes >= 2 ? 0.94 : 0.70)));
-            // Filter weak single-model hallucinations when multiple models are active
-            if (activeModels.length >= 2 && votes === 1 && rawMaxConf < 0.55) {
+            // Filter weak single-model hallucinations when multiple models are active (allow >= 0.44 for extreme single-corner peeks)
+            if (activeModels.length >= 2 && votes === 1 && rawMaxConf < 0.44) {
                 continue;
             }
             if (calibrated < minFinalConf)
@@ -516,12 +527,13 @@ class CardVisionAIService {
         });
         const finalCards = [];
         const hasStrongConsensus = fusedCandidates.some((c) => c.votes >= Math.min(2, activeModels.length) && c.confidence >= 0.65);
+        const conflictIoU = mode === 'sniper' ? 0.36 : 0.48;
         for (const card of fusedCandidates) {
             // Suppress weak 1-model ghost detections in Sniper ROI when a strong multi-model card is already locked
-            if (mode === 'sniper' && hasStrongConsensus && activeModels.length >= 2 && card.votes === 1 && card.rawMaxConf < 0.72) {
+            if (mode === 'sniper' && hasStrongConsensus && activeModels.length >= 2 && card.votes === 1 && card.rawMaxConf < 0.78) {
                 continue;
             }
-            const conflicts = finalCards.some((kept) => boxIoU(kept.box, card.box) > 0.48);
+            const conflicts = finalCards.some((kept) => boxIoU(kept.box, card.box) > conflictIoU);
             if (!conflicts) {
                 finalCards.push(card);
             }
@@ -564,6 +576,7 @@ class CardVisionAIService {
                 activeModels = this.models;
             const fastModels = this.models.filter((m) => m.spec.fastEligible);
             const helperModels = fastModels.length > 0 ? fastModels : activeModels;
+            const heavyModels = activeModels.filter((m) => !m.spec.fastEligible);
             // Identify center frame index (e.g. index 1 for 3-frame burst [T-1, T, T+1], index 0 for single frame)
             const centerIdx = frames.length === 3 ? 1 : 0;
             const buffers = frames.map(decodeBase64Image);
@@ -576,43 +589,98 @@ class CardVisionAIService {
             const centerMeta = await this.sharp(buffers[centerIdx]).metadata();
             const cW = centerMeta.width || 640;
             const cH = centerMeta.height || 640;
+            const DARK_FELT = { r: 24, g: 82, b: 48 };
+            let winningPrepCfg = {
+                allowUpscale: mode === 'full',
+                maxFit: mode === 'sniper' ? 520 : 640
+            };
+            const isStrongEnough = (list) => list.length > 0 &&
+                list[0].votes >= Math.min(2, activeModels.length) &&
+                list[0].confidence >= 0.65;
             if (mode === 'sniper') {
-                // Pass A: Natural 1:1 Centered Pad (proven 100% on close/medium/partial flashed cards!)
+                // Pass 1: Fast-Probe Natural 1:1 Centered Pad (~180ms with LGD3+LGD4 first; confirm with YOLOv8l if hit!)
+                // Saves ~650ms on close-up single-corner shots where 520px is empty while keeping full 3/3 on normal shots!
                 const prepNat = await this.prepareTensor(buffers[centerIdx], { allowUpscale: false, maxFit: 520 });
                 passesRun.push('sniper:natural_1x');
-                const detsNat = await this.runModelsOnTensor(activeModels, prepNat, confThreshold, centerIdx, 'nat1x');
-                allDets.push(...detsNat);
-                perFrameDets[centerIdx].push(...detsNat);
-                // Evaluate whether we need Pass B (Zoomed 640x640) for tiny/far cards
-                let prelim = this.fuseDetections(detsNat, activeModels, 1, 'sniper', 0.25);
-                const needZoom = Math.max(cW, cH) < 580 && (prelim.length === 0 ||
-                    prelim[0].votes < Math.min(2, activeModels.length) ||
-                    prelim[0].confidence < 0.62);
-                if (needZoom) {
-                    const prepZoom = await this.prepareTensor(buffers[centerIdx], { allowUpscale: true, maxFit: 640 });
+                const detsNatFast = await this.runModelsOnTensor(helperModels, prepNat, confThreshold, centerIdx, 'nat1x');
+                allDets.push(...detsNatFast);
+                perFrameDets[centerIdx].push(...detsNatFast);
+                if (detsNatFast.length > 0 && heavyModels.length > 0) {
+                    const detsNatHeavy = await this.runModelsOnTensor(heavyModels, prepNat, confThreshold, centerIdx, 'nat1x_h');
+                    allDets.push(...detsNatHeavy);
+                    perFrameDets[centerIdx].push(...detsNatHeavy);
+                }
+                let prelim = this.fuseDetections(perFrameDets[centerIdx], activeModels, 1, 'sniper', 0.25);
+                // Pass 2: Close-Up / Single-Corner Shrink Pyramid (240px + 175px + contrast/sharpen on dark felt)
+                // Rescues close-up hand-held or 1-corner-only peeked cards whose pip is 3-4x larger than YOLO training scale!
+                if (!isStrongEnough(prelim)) {
+                    const cfg240 = { allowUpscale: false, maxFit: 240, enhance: true, padBg: DARK_FELT };
+                    const prep240 = await this.prepareTensor(buffers[centerIdx], cfg240);
+                    passesRun.push('sniper:corner_240');
+                    const dets240 = await this.runModelsOnTensor(activeModels, prep240, confThreshold, centerIdx, 'corner240');
+                    allDets.push(...dets240);
+                    perFrameDets[centerIdx].push(...dets240);
+                    if (dets240.length > 0)
+                        winningPrepCfg = cfg240;
+                    prelim = this.fuseDetections(perFrameDets[centerIdx], activeModels, 1, 'sniper', 0.25);
+                    // If still not strong multi-model consensus, also run tighter 175px shrink (nails 2♣ vs 2♠ & extreme close-ups!)
+                    if (!isStrongEnough(prelim)) {
+                        const cfg175 = { allowUpscale: false, maxFit: 175, enhance: true, padBg: DARK_FELT };
+                        const prep175 = await this.prepareTensor(buffers[centerIdx], cfg175);
+                        passesRun.push('sniper:corner_175');
+                        const dets175 = await this.runModelsOnTensor(activeModels, prep175, confThreshold, centerIdx, 'corner175');
+                        allDets.push(...dets175);
+                        perFrameDets[centerIdx].push(...dets175);
+                        if (dets175.length > 0 && dets240.length === 0)
+                            winningPrepCfg = cfg175;
+                        prelim = this.fuseDetections(perFrameDets[centerIdx], activeModels, 1, 'sniper', 0.25);
+                    }
+                }
+                // Pass 3: Zoomed 640x640 ONLY if card is still missing and ROI is small (far-away tiny card rescue)
+                if (prelim.length === 0 && Math.max(cW, cH) < 560) {
+                    const cfgZoom = { allowUpscale: true, maxFit: 640 };
+                    const prepZoom = await this.prepareTensor(buffers[centerIdx], cfgZoom);
                     passesRun.push('sniper:zoom_640');
-                    const detsZoom = await this.runModelsOnTensor(activeModels, prepZoom, confThreshold, centerIdx, 'zoom640');
-                    allDets.push(...detsZoom);
-                    perFrameDets[centerIdx].push(...detsZoom);
+                    const detsZoomFast = await this.runModelsOnTensor(helperModels, prepZoom, confThreshold, centerIdx, 'zoom640');
+                    allDets.push(...detsZoomFast);
+                    perFrameDets[centerIdx].push(...detsZoomFast);
+                    if (detsZoomFast.length > 0 && heavyModels.length > 0) {
+                        const detsZoomHeavy = await this.runModelsOnTensor(heavyModels, prepZoom, confThreshold, centerIdx, 'zoom640_h');
+                        allDets.push(...detsZoomHeavy);
+                        perFrameDets[centerIdx].push(...detsZoomHeavy);
+                    }
+                    if (detsZoomFast.length > 0)
+                        winningPrepCfg = cfgZoom;
                     prelim = this.fuseDetections(perFrameDets[centerIdx], activeModels, 1, 'sniper', 0.25);
                 }
-                // Pass C: Smart Adaptive Rotation TTA (90° & 180°) when autoRotate is ON and card is still uncertain
+                // Pass 4: Fast-Probe Rotation TTA (90° / 180° / 270°) — probes with fast models (~180ms), confirms hit with YOLOv8l!
                 const needRotate = autoRotate && (prelim.length === 0 ||
-                    prelim[0].votes < Math.min(2, activeModels.length) ||
-                    prelim[0].confidence < 0.68);
+                    (prelim[0].votes < Math.min(2, activeModels.length) && prelim[0].confidence < 0.62));
                 if (needRotate) {
-                    // Run fast specialists first on 90° and 180° (and 270° if still empty) to keep latency ultra-low!
-                    const rotAngles = [90, 180];
+                    const rotCfg = prelim.length === 0
+                        ? { allowUpscale: false, maxFit: 210, enhance: true, padBg: DARK_FELT }
+                        : winningPrepCfg;
+                    const rotAngles = [90, 180, 270];
                     for (const ang of rotAngles) {
                         const prepRot = await this.prepareTensor(buffers[centerIdx], {
-                            allowUpscale: Math.max(cW, cH) < 260,
-                            rotateCW: ang,
-                            maxFit: 520
+                            ...rotCfg,
+                            rotateCW: ang
                         });
                         passesRun.push(`sniper:rot_${ang}`);
-                        const rotDets = await this.runModelsOnTensor(prelim.length === 0 ? activeModels : helperModels, prepRot, confThreshold, centerIdx, `rot${ang}`, ang);
-                        allDets.push(...rotDets);
-                        perFrameDets[centerIdx].push(...rotDets);
+                        const rotFast = await this.runModelsOnTensor(helperModels, prepRot, confThreshold, centerIdx, `rot${ang}`, ang);
+                        allDets.push(...rotFast);
+                        perFrameDets[centerIdx].push(...rotFast);
+                        if (rotFast.length > 0) {
+                            if (heavyModels.length > 0) {
+                                const rotHeavy = await this.runModelsOnTensor(heavyModels, prepRot, confThreshold, centerIdx, `rot${ang}_h`, ang);
+                                allDets.push(...rotHeavy);
+                                perFrameDets[centerIdx].push(...rotHeavy);
+                            }
+                            winningPrepCfg = rotCfg;
+                            prelim = this.fuseDetections(perFrameDets[centerIdx], activeModels, 1, 'sniper', 0.25);
+                            if (isStrongEnough(prelim))
+                                break;
+                        }
                     }
                 }
             }
@@ -655,20 +723,27 @@ class CardVisionAIService {
             perFrameElapsed[centerIdx] = Date.now() - tCenter;
             // --- STEP B: 120fps Burst Neighbor Frames (T-1, T+1) ---
             const centerFused = this.fuseDetections(perFrameDets[centerIdx], activeModels, 1, mode, 0.25);
-            const centerIsStrong = centerFused.length > 0 && centerFused[0].confidence >= 0.75 && centerFused[0].votes >= Math.min(2, activeModels.length);
+            const centerHasCard = centerFused.length > 0 && centerFused[0].confidence >= 0.55;
             for (let i = 0; i < frames.length; i++) {
                 if (i === centerIdx)
                     continue;
                 const tf = Date.now();
-                // If center frame was weak/blurred (thrown card mid-blur!), use FULL activeModels on neighbor frames to rescue!
-                // If center frame was already sharp, use fast specialist models to confirm consensus in ~130ms!
-                const modelsForNeighbor = centerIsStrong ? helperModels : activeModels;
-                const prepN = await this.prepareTensor(buffers[i], {
-                    allowUpscale: mode === 'full',
-                    maxFit: mode === 'sniper' ? 520 : 640
-                });
-                passesRun.push(`burst_f${i}:${centerIsStrong ? 'confirm' : 'rescue'}`);
-                const nDets = await this.runModelsOnTensor(modelsForNeighbor, prepN, confThreshold, i, `burst${i}`);
+                // Reuse the EXACT winning scale discovered on center frame (so close-up corners confirm cleanly in ~150ms!)
+                const modelsForNeighbor = centerHasCard ? helperModels : activeModels;
+                const prepN = await this.prepareTensor(buffers[i], winningPrepCfg);
+                passesRun.push(`burst_f${i}:${centerHasCard ? 'confirm' : 'rescue'}`);
+                let nDets = await this.runModelsOnTensor(modelsForNeighbor, prepN, confThreshold, i, `burst${i}`);
+                // If center frame was totally blurred/empty and neighbor at 520px also missed, rescue neighbor at close-up 210px!
+                if (!centerHasCard && nDets.length === 0 && mode === 'sniper' && winningPrepCfg.maxFit > 260) {
+                    const prepNClose = await this.prepareTensor(buffers[i], {
+                        allowUpscale: false,
+                        maxFit: 210,
+                        enhance: true,
+                        padBg: DARK_FELT
+                    });
+                    passesRun.push(`burst_f${i}:corner_210`);
+                    nDets = await this.runModelsOnTensor(helperModels, prepNClose, confThreshold, i, `burst${i}_c210`);
+                }
                 allDets.push(...nDets);
                 perFrameDets[i].push(...nDets);
                 perFrameElapsed[i] = Date.now() - tf;
