@@ -9,6 +9,7 @@ import {
   AiDetectResponse,
   AiDetectedCard,
   AiCapturePayload,
+  AiCaptureMeta,
   AiRoundItem
 } from './types';
 import { Navbar } from './components/Navbar';
@@ -107,21 +108,28 @@ export const App: React.FC = () => {
 
   const [activeSnapshotFrames, setActiveSnapshotFrames] = useState<string[]>([]);
   const [activeTimestamps, setActiveTimestamps] = useState<number[]>([]);
+  const [activeCaptureMeta, setActiveCaptureMeta] = useState<AiCaptureMeta | null>(null);
   const [activeAiResult, setActiveAiResult] = useState<AiDetectResponse | null>(null);
   const [roundItems, setRoundItems] = useState<AiRoundItem[]>([]);
   const [selectedRoundItemId, setSelectedRoundItemId] = useState<string | null>(null);
+
+  // Dọn sạch 100% ảnh đã chụp & kết quả AI khỏi RAM (gọi khi bấm Xong Phiên / Ván mới / Thoát AI)
+  const clearAllAiSnapshots = useCallback(() => {
+    setActiveSnapshotFrames([]);
+    setActiveTimestamps([]);
+    setActiveCaptureMeta(null);
+    setActiveAiResult(null);
+    setAiError(null);
+    setRoundItems([]);
+    setSelectedRoundItemId(null);
+  }, []);
 
   const handleLockAiLab = useCallback(() => {
     try { sessionStorage.removeItem('server1_ai_lab_token'); } catch {}
     setAiLabToken(null);
     setAiStatus(null);
-    setAiError(null);
-    setActiveAiResult(null);
-    setActiveSnapshotFrames([]);
-    setActiveTimestamps([]);
-    setRoundItems([]);
-    setSelectedRoundItemId(null);
-  }, []);
+    clearAllAiSnapshots();
+  }, [clearAllAiSnapshots]);
 
   const handleUnlockAiLab = useCallback(async (password: string): Promise<{ ok: boolean; error?: string }> => {
     if (!token) return { ok: false, error: 'Chưa đăng nhập.' };
@@ -209,8 +217,19 @@ export const App: React.FC = () => {
     if (splitLayout === 'single') {
       setSplitLayout('60-40');
     }
+    const captureMeta: AiCaptureMeta = {
+      sourceType: payload.sourceType,
+      videoWidth: payload.videoWidth,
+      videoHeight: payload.videoHeight,
+      cropWidth: payload.cropWidth,
+      cropHeight: payload.cropHeight,
+      scannedFrames: payload.scannedFrames,
+      sharpnessScores: payload.sharpnessScores,
+      burstRadius: payload.burstRadius
+    };
     setActiveSnapshotFrames(payload.frames);
     setActiveTimestamps(payload.timestamps);
+    setActiveCaptureMeta(captureMeta);
     setAiError(null);
     setAiLoading(true);
 
@@ -272,9 +291,29 @@ export const App: React.FC = () => {
           snapshotFrames: payload.frames,
           bestFrameIndex: data.bestFrameIndex,
           timestamps: payload.timestamps,
+          captureMeta,
           result: data
         };
-        setRoundItems((prev) => [...prev, newItem]);
+        // Thu gọn bộ nhớ ảnh của các lá cũ trong ván: chỉ giữ duy nhất 1 ảnh bestFrame để không phình RAM
+        setRoundItems((prev) => {
+          const compacted = prev.map((old) => {
+            if (old.snapshotFrames.length <= 1) return old;
+            const bIdx = Math.max(0, Math.min(old.bestFrameIndex, old.snapshotFrames.length - 1));
+            const bestImg = old.snapshotFrames[bIdx];
+            const bestTs = old.timestamps[bIdx] ?? 0;
+            const bestSharp = old.captureMeta?.sharpnessScores?.[bIdx];
+            return {
+              ...old,
+              snapshotFrames: bestImg ? [bestImg] : [],
+              timestamps: [bestTs],
+              bestFrameIndex: 0,
+              captureMeta: old.captureMeta
+                ? { ...old.captureMeta, sharpnessScores: typeof bestSharp === 'number' ? [bestSharp] : undefined }
+                : undefined
+            };
+          });
+          return [...compacted, newItem];
+        });
         setSelectedRoundItemId(newItem.id);
       }
       fetchAiStatus(false);
@@ -290,6 +329,7 @@ export const App: React.FC = () => {
     if (item.snapshotFrames.length > 0) {
       setActiveSnapshotFrames(item.snapshotFrames);
       setActiveTimestamps(item.timestamps);
+      setActiveCaptureMeta(item.captureMeta || null);
     }
     if (item.result) {
       setActiveAiResult(item.result);
@@ -437,13 +477,12 @@ export const App: React.FC = () => {
   }, [emitSyncRoundToApp, roundItems]);
 
   const handleClearRound = useCallback(() => {
-    setRoundItems([]);
-    setSelectedRoundItemId(null);
+    clearAllAiSnapshots();
     if (socket) {
       const targetRoom = currentRoomIdRef.current || user?.id || '';
       socket.emit('live_remote_card', { action: 'CLEAR', roomId: targetRoom, source: 'WEB' });
     }
-  }, [socket, user?.id]);
+  }, [clearAllAiSnapshots, socket, user?.id]);
 
   const handleSetAppMode = (mode: 'mode1' | 'mode2') => {
     setAppMode(mode);
@@ -501,8 +540,7 @@ export const App: React.FC = () => {
     newSocket.on('round_finished', (data) => {
       if (data?.roomId && currentRoomIdRef.current && data.roomId !== currentRoomIdRef.current) return;
       setFinishRoundTrigger((prev) => prev + 1);
-      setRoundItems([]);
-      setSelectedRoundItemId(null);
+      clearAllAiSnapshots();
       const targetRoom = data?.roomId || currentRoomIdRef.current;
       // Tự động kiểm tra luồng live hiện tại thay vì ép về null
       fetch(`/api/stream/active?roomId=${encodeURIComponent(targetRoom || '')}`, {
@@ -658,15 +696,14 @@ export const App: React.FC = () => {
     setUser(null);
   };
 
-  // Finish round callback (resets cards & DVR frame buffer for this room)
+  // Finish round callback (resets cards & DVR frame buffer for this room + wipes all AI snapshots from RAM)
   const handleFinishRound = () => {
     const targetRoom = currentRoomIdRef.current || currentRoomId;
     if (socket) {
       socket.emit('finish_round', { roomId: targetRoom });
       socket.emit('live_remote_card', { action: 'CLEAR', roomId: targetRoom, source: 'WEB' });
     }
-    setRoundItems([]);
-    setSelectedRoundItemId(null);
+    clearAllAiSnapshots();
     setFinishRoundTrigger((prev) => prev + 1);
     // Kiểm tra ngay luồng Live từ server
     fetch(`/api/stream/active?roomId=${encodeURIComponent(targetRoom)}`)
@@ -886,6 +923,7 @@ export const App: React.FC = () => {
                     onToggleSniper={() => setSniperEnabled((v) => !v)}
                     activeSnapshotFrames={activeSnapshotFrames}
                     activeTimestamps={activeTimestamps}
+                    activeCaptureMeta={activeCaptureMeta}
                     activeResult={activeAiResult}
                     roundItems={roundItems}
                     selectedRoundItemId={selectedRoundItemId}

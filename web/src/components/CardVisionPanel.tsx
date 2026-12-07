@@ -23,7 +23,8 @@ import {
   AiDetectResponse,
   AiDetectedCard,
   AiRoundItem,
-  AiCapturePayload
+  AiCapturePayload,
+  AiCaptureMeta
 } from '../types';
 
 interface CardVisionPanelProps {
@@ -38,6 +39,7 @@ interface CardVisionPanelProps {
   onToggleSniper: () => void;
   activeSnapshotFrames: string[];
   activeTimestamps: number[];
+  activeCaptureMeta?: AiCaptureMeta | null;
   activeResult: AiDetectResponse | null;
   roundItems: AiRoundItem[];
   selectedRoundItemId: string | null;
@@ -89,6 +91,7 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
   onToggleSniper,
   activeSnapshotFrames,
   activeTimestamps,
+  activeCaptureMeta,
   activeResult,
   roundItems,
   selectedRoundItemId,
@@ -116,6 +119,10 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
       : (activeResult?.bestFrameIndex ?? (activeSnapshotFrames.length === 3 ? 1 : 0));
 
   const currentImgSrc = activeSnapshotFrames[effectiveFrameIdx] || activeSnapshotFrames[0] || null;
+  const maxSharpness = activeCaptureMeta?.sharpnessScores && activeCaptureMeta.sharpnessScores.length > 0
+    ? Math.max(...activeCaptureMeta.sharpnessScores)
+    : null;
+  const isLowFocusSharpness = maxSharpness !== null && maxSharpness < 14;
   const detectedCards = activeResult?.cards || [];
   const primaryCard = activeResult?.primaryCard || detectedCards[0] || null;
 
@@ -280,6 +287,7 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
               <img
                 src={currentImgSrc}
                 alt="ROI Snapshot"
+                style={{ imageRendering: '-webkit-optimize-contrast' }}
                 className="w-full h-full object-contain select-none"
               />
               {/* Crisp SVG Bounding Box Overlay */}
@@ -315,13 +323,27 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
               )}
 
               {/* Corner Badges over Snapshot */}
-              <div className="absolute top-2 left-2 flex items-center gap-1.5">
+              <div className="absolute top-2 left-2 flex flex-wrap items-center gap-1 max-w-[78%]">
                 <span className="px-2 py-0.5 rounded-md bg-black/80 backdrop-blur text-[10px] font-mono font-bold text-emerald-300 border border-emerald-500/40">
-                  {activeResult?.mode === 'full' ? '📷 TOÀN MÀN HÌNH' : '🎯 ZOOM VÙNG ROI'}
+                  {activeCaptureMeta?.sourceType === 'HLS'
+                    ? `HLS GỐC ${activeCaptureMeta.videoWidth}×${activeCaptureMeta.videoHeight}`
+                    : activeCaptureMeta?.sourceType === 'WEBRTC'
+                      ? `LIVE ${activeCaptureMeta.videoWidth}×${activeCaptureMeta.videoHeight}`
+                      : (activeResult?.mode === 'full' ? '📷 TOÀN MÀN' : '🎯 ZOOM ROI')}
                 </span>
-                {activeTimestamps.length > 1 && (
-                  <span className="px-2 py-0.5 rounded-md bg-black/80 backdrop-blur text-[10px] font-mono font-bold text-amber-300 border border-amber-500/40">
-                    Frame {activeTimestamps[effectiveFrameIdx] === 0 ? 'T=0ms ★' : `T${activeTimestamps[effectiveFrameIdx] > 0 ? '+' : ''}${activeTimestamps[effectiveFrameIdx]}ms`}
+                {activeCaptureMeta?.cropWidth && activeCaptureMeta?.cropHeight && (
+                  <span className="px-1.5 py-0.5 rounded-md bg-black/80 backdrop-blur text-[10px] font-mono text-slate-300 border border-white/15">
+                    {activeCaptureMeta.cropWidth}×{activeCaptureMeta.cropHeight}px
+                  </span>
+                )}
+                {activeCaptureMeta?.scannedFrames && activeCaptureMeta.scannedFrames > 3 && (
+                  <span className="px-1.5 py-0.5 rounded-md bg-cyan-950/90 backdrop-blur text-[10px] font-mono font-bold text-cyan-300 border border-cyan-500/40">
+                    Quét {activeCaptureMeta.scannedFrames}F ➔ Top {activeSnapshotFrames.length} nét
+                  </span>
+                )}
+                {isLowFocusSharpness && (
+                  <span className="px-1.5 py-0.5 rounded-md bg-amber-950/90 backdrop-blur text-[10px] font-bold text-amber-300 border border-amber-500/50">
+                    ⚠️ Mờ lấy nét camera
                   </span>
                 )}
               </div>
@@ -569,13 +591,15 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
           )}
         </div>
 
-        {/* 3. 3-Frame 120fps Burst Strip */}
+        {/* 3. Top-3 Peak Sharpness Frames Strip */}
         {activeSnapshotFrames.length > 1 && (
           <div className="rounded-xl bg-slate-900/75 border border-white/10 p-2 space-y-1.5">
             <div className="flex items-center justify-between text-[10px] font-bold text-slate-400">
               <span className="flex items-center gap-1">
                 <Layers className="w-3 h-3 text-cyan-400" />
-                SO KHỚP {activeSnapshotFrames.length} FRAME 120FPS
+                {activeCaptureMeta?.scannedFrames && activeCaptureMeta.scannedFrames > activeSnapshotFrames.length
+                  ? `TOP ${activeSnapshotFrames.length} ĐỈNH NÉT (QUÉT ${activeCaptureMeta.scannedFrames} FRAME)`
+                  : `SO KHỚP ${activeSnapshotFrames.length} FRAME 120FPS`}
               </span>
               <span className="text-cyan-300 font-mono">Click khung để soi kỹ</span>
             </div>
@@ -586,6 +610,7 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
                 const isViewing = idx === effectiveFrameIdx;
                 const ts = activeTimestamps[idx] ?? 0;
                 const tsLabel = ts === 0 ? 'T=0ms' : `T${ts > 0 ? '+' : ''}${ts}ms`;
+                const sharpVal = activeCaptureMeta?.sharpnessScores?.[idx];
                 return (
                   <button
                     key={idx}
@@ -601,6 +626,11 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
                     <div className="absolute top-0.5 left-0.5 px-1 py-0.2 rounded bg-black/80 text-[9px] font-mono text-white">
                       {isBest ? `★ ${tsLabel}` : tsLabel}
                     </div>
+                    {typeof sharpVal === 'number' && (
+                      <div className="absolute top-0.5 right-0.5 px-1 py-0.2 rounded bg-black/80 text-[9px] font-mono text-cyan-300">
+                        Nét {Math.round(sharpVal)}
+                      </div>
+                    )}
                     <div className="px-1.5 py-0.5 bg-slate-950/95 flex items-center justify-between text-[10px] font-mono">
                       <span className="font-bold text-emerald-300 truncate">
                         {fr?.cards?.[0]?.displayShort || '—'}

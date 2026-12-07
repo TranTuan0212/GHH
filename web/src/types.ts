@@ -144,13 +144,32 @@ export interface AiStatusInfo {
 }
 
 export interface AiCapturePayload {
-  frames: string[]; // base64 JPEG data URLs (1 or 3 frames)
-  timestamps: number[]; // relative ms e.g. [-8, 0, +8] or [0]
+  frames: string[]; // base64 JPEG data URLs (1 or top-3 sharpest frames)
+  timestamps: number[]; // relative ms e.g. [-33, 0, +25] or [0]
   mode: 'sniper' | 'full';
   autoRotate: boolean;
   roiSizePx?: number;
   capturedAt: number;
   sourceTimeSec?: number;
+  sourceType?: 'HLS' | 'WEBRTC' | 'UPLOAD';
+  videoWidth?: number;
+  videoHeight?: number;
+  cropWidth?: number;
+  cropHeight?: number;
+  scannedFrames?: number;
+  sharpnessScores?: number[];
+  burstRadius?: 0 | 3 | 10;
+}
+
+export interface AiCaptureMeta {
+  sourceType?: 'HLS' | 'WEBRTC' | 'UPLOAD';
+  videoWidth?: number;
+  videoHeight?: number;
+  cropWidth?: number;
+  cropHeight?: number;
+  scannedFrames?: number;
+  sharpnessScores?: number[];
+  burstRadius?: 0 | 3 | 10;
 }
 
 export interface AiRoundItem {
@@ -168,6 +187,7 @@ export interface AiRoundItem {
   snapshotFrames: string[];
   bestFrameIndex: number;
   timestamps: number[];
+  captureMeta?: AiCaptureMeta;
   result?: AiDetectResponse;
 }
 

@@ -272,6 +272,10 @@ class CardVisionAIService {
     if (!this.sharp) {
       try {
         this.sharp = require('sharp');
+        // Bound libvips cache strictly so repeated snapshots never accumulate RAM on VPS
+        if (typeof this.sharp.cache === 'function') {
+          this.sharp.cache({ memory: 20, files: 0, items: 10 });
+        }
       } catch {
         this.missingDeps.push('sharp');
       }
