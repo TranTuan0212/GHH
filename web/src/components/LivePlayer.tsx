@@ -352,13 +352,14 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
     }
   }, []);
 
-  // Tự động lưu ngầm tối đa 12 khung hình trên Canvas rời (KHÔNG dùng createImageBitmap giữ surface GPU của bộ giải mã video -> tránh triệt để kẹt Slow-Mo trên màn hình to!)
+  // Chỉ chạy vòng đệm ngầm khi đang LIVE (8 khung 640px mỗi 70ms).
+  // Cố ý TẮT hoàn toàn vòng đệm khi đang Slow-Mo (!isLive) để tránh drawImage GPU liên tục gây đứng video trên màn hình to / Fullscreen!
   useEffect(() => {
-    if (!sniperEnabled || !onAiCapture || (aiBurstRadius === 0 && reactionOffsetMs === 0)) {
+    if (!isLive || !sniperEnabled || !onAiCapture || (aiBurstRadius === 0 && reactionOffsetMs === 0)) {
       clearRollingBuffer();
       return;
     }
-    const vid = isLive && hasLiveFrame ? liveVideoRef.current : replayVideoRef.current;
+    const vid = hasLiveFrame ? liveVideoRef.current : replayVideoRef.current;
     if (!vid) return;
 
     let cancelled = false;
@@ -366,21 +367,21 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
     let rafId: number | null = null;
     let lastMediaTime = -1;
     let lastWallCapture = 0;
-    const maxKeep = 12;
+    const maxKeep = 8;
 
     const captureIntoRing = (mediaTime: number) => {
       if (cancelled || suppressSeekUiRef.current || isCapturingAiRef.current) return;
       if (vid.paused || vid.videoWidth === 0 || vid.videoHeight === 0) return;
       const nowWall = performance.now();
-      // Lấy mẫu mỗi ~35ms -> 12 khung phủ trọn ~420-550ms quá khứ, siêu nhẹ GPU/VRAM!
-      if (nowWall - lastWallCapture < 35) return;
+      // Lấy mẫu mỗi ~70ms ở kích thước tối đa 640px -> 8 khung phủ ~560ms quá khứ, cực nhẹ GPU/VRAM!
+      if (nowWall - lastWallCapture < 70) return;
       if (!isLive && Math.abs(mediaTime - lastMediaTime) < 0.002) return;
       lastMediaTime = mediaTime;
       lastWallCapture = nowWall;
 
       const rawW = vid.videoWidth;
       const rawH = vid.videoHeight;
-      const maxRingSide = 1280;
+      const maxRingSide = 640;
       const sc = Math.min(1, maxRingSide / Math.max(rawW, rawH));
       const cw = Math.max(16, Math.round(rawW * sc));
       const ch = Math.max(16, Math.round(rawH * sc));
@@ -795,6 +796,8 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
     });
   };
 
+  const lastManualPauseAtRef = useRef<number>(0);
+
   const triggerAiCapture = useCallback(
     async (mode: 'sniper' | 'full', explicitCursor?: { x: number; y: number } | null) => {
       const cb = onAiCaptureRef.current;
@@ -810,10 +813,13 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
         return;
       }
 
+      const wasPlayingBeforeCap = !activeVid.paused;
+      const isPlayingSlowFastPath = !isLiveRef.current && wasPlayingBeforeCap;
+
       isCapturingAiRef.current = true;
       lastCaptureAtRef.current = now;
       const radius = mode === 'sniper' ? aiBurstRadiusRef.current : 0;
-      if (radius > 0) setIsScanningBurst(true);
+      if (radius > 0 && !isPlayingSlowFastPath) setIsScanningBurst(true);
       // Watchdog an toàn 2.5s: tuyệt đối không bao giờ khóa cờ chụp nếu trình duyệt khựng video frame
       const captureWatchdog = window.setTimeout(() => {
         isCapturingAiRef.current = false;
@@ -844,10 +850,33 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
       try {
         const sourceTimeSec = activeVid.currentTime || 0;
         const clickWall = performance.now();
-        const reactMs = mode === 'sniper' ? reactionOffsetMsRef.current : 0;
+        const reactMs = mode === 'sniper' && !isPlayingSlowFastPath ? reactionOffsetMsRef.current : 0;
         const candidates: ScannedCandidate[] = [];
 
-        if (radius === 0 && reactMs === 0) {
+        if (isPlayingSlowFastPath) {
+          // 🚀 SLOW-MO ĐANG PHÁT: Chụp tức thì đúng 1 khung ROI tại T=0ms (<2ms chạm GPU <video>),
+          // KHÔNG chờ waitNextPlayedVideoFrame, KHÔNG quét vòng đệm hay nén 6 ảnh filmstrip
+          // -> Video Slow-Mo màn hình to / Fullscreen chạy mượt tuyệt đối không bao giờ bị đứng!
+          const c0 = captureFrameCanvasFromSource(activeVid, activeVid.videoWidth, activeVid.videoHeight, mode, cursorPos);
+          if (c0) {
+            candidates.push({
+              canvas: c0.canvas,
+              offsetIdx: 0,
+              tsMs: 0,
+              sharpness: 50,
+              hash: new Float32Array(64),
+              cropW: c0.cropW,
+              cropH: c0.cropH
+            });
+          }
+          // Nhường 1 nhịp để GPU/trình duyệt đẩy khung video kế tiếp rồi mới chạy xử lý ảnh + toDataURL trên CPU
+          await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+          if (candidates.length === 1) {
+            const m0 = measureCanvasSharpness(candidates[0].canvas);
+            candidates[0].sharpness = m0.score;
+            candidates[0].hash = m0.hash;
+          }
+        } else if (radius === 0 && reactMs === 0) {
           const cap = captureFrameCanvasFromSource(activeVid, activeVid.videoWidth, activeVid.videoHeight, mode, cursorPos);
           if (cap) {
             const m = measureCanvasSharpness(cap.canvas);
@@ -1028,34 +1057,37 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
           }
         }
 
-        // 🎞️ Tạo dải tối đa 6 khung thời gian trải đều (KHÔNG chạy sharpen JS trên 6 ảnh phụ để bấm liên tiếp mượt tuyệt đối!)
-        const chronoAll = [...candidates].sort((a, b) => a.offsetIdx - b.offsetIdx);
-        const filmstripPicks: ScannedCandidate[] = [];
-        if (chronoAll.length <= 6) {
-          filmstripPicks.push(...chronoAll);
-        } else {
-          const step = (chronoAll.length - 1) / 5;
-          for (let i = 0; i < 6; i++) {
-            const c = chronoAll[Math.round(i * step)];
-            if (c && !filmstripPicks.includes(c)) filmstripPicks.push(c);
+        // 🎞️ Tạo dải tối đa 6 khung thời gian trải đều (bỏ qua tạo ảnh phụ khi Slow-Mo đang phát để không nén thừa toDataURL)
+        let filmstrip: AiFilmstripFrame[] = [];
+        if (!isPlayingSlowFastPath) {
+          const chronoAll = [...candidates].sort((a, b) => a.offsetIdx - b.offsetIdx);
+          const filmstripPicks: ScannedCandidate[] = [];
+          if (chronoAll.length <= 6) {
+            filmstripPicks.push(...chronoAll);
+          } else {
+            const step = (chronoAll.length - 1) / 5;
+            for (let i = 0; i < 6; i++) {
+              const c = chronoAll[Math.round(i * step)];
+              if (c && !filmstripPicks.includes(c)) filmstripPicks.push(c);
+            }
           }
+          filmstrip = filmstripPicks.map((item) => {
+            const maxF = 360;
+            const sc = Math.min(1, maxF / Math.max(item.canvas.width, item.canvas.height));
+            const fc = document.createElement('canvas');
+            fc.width = Math.max(64, Math.round(item.canvas.width * sc));
+            fc.height = Math.max(64, Math.round(item.canvas.height * sc));
+            const fctx = fc.getContext('2d');
+            if (fctx) {
+              fctx.drawImage(item.canvas, 0, 0, fc.width, fc.height);
+            }
+            return {
+              src: fc.toDataURL('image/jpeg', 0.84),
+              tsMs: item.tsMs,
+              sharpness: item.sharpness
+            };
+          });
         }
-        const filmstrip: AiFilmstripFrame[] = filmstripPicks.map((item) => {
-          const maxF = 360;
-          const sc = Math.min(1, maxF / Math.max(item.canvas.width, item.canvas.height));
-          const fc = document.createElement('canvas');
-          fc.width = Math.max(64, Math.round(item.canvas.width * sc));
-          fc.height = Math.max(64, Math.round(item.canvas.height * sc));
-          const fctx = fc.getContext('2d');
-          if (fctx) {
-            fctx.drawImage(item.canvas, 0, 0, fc.width, fc.height);
-          }
-          return {
-            src: fc.toDataURL('image/jpeg', 0.84),
-            tsMs: item.tsMs,
-            sharpness: item.sharpness
-          };
-        });
 
         // ✨ Áp dụng khử mờ Unsharp Mask + Auto-Contrast & giới hạn cạnh tối đa 720px (Q 0.90) để gửi siêu nhẹ (~50KB/ảnh, không bao giờ chạm giới hạn Nginx 1MB trên màn hình to!)
         const doEnhance = isSharpBoostRef.current && mode === 'sniper';
@@ -1084,6 +1116,10 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
           sharpnessScores.push(item.sharpness);
         }
 
+        if (isPlayingSlowFastPath && frames[0]) {
+          filmstrip = [{ src: frames[0], tsMs: 0, sharpness: sharpnessScores[0] ?? 50 }];
+        }
+
         cb({
           frames,
           timestamps,
@@ -1110,6 +1146,20 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
         window.clearTimeout(captureWatchdog);
         isCapturingAiRef.current = false;
         setIsScanningBurst(false);
+        // 🛡️ Auto-Resume Guard: nếu video đang phát trước lúc chụp nhưng bị trình duyệt tự ngắt pause (nhất là Slow-Mo Fullscreen), lập tức khôi phục chạy tiếp!
+        if (wasPlayingBeforeCap && activeVid && lastManualPauseAtRef.current < now) {
+          const ensureStillPlaying = () => {
+            if (!activeVid || lastManualPauseAtRef.current >= now) return;
+            if (activeVid.paused) {
+              if (!isLiveRef.current) {
+                activeVid.playbackRate = playbackRateRef.current;
+              }
+              activeVid.play().catch(() => {});
+            }
+          };
+          ensureStillPlaying();
+          window.setTimeout(ensureStillPlaying, 120);
+        }
       }
     },
     [captureFrameCanvasFromSource]
@@ -2611,15 +2661,22 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
           setStreamDimensions({ width: video.videoWidth, height: video.videoHeight });
         }
 
-        // Xử lý tự động cứu khi video bị khựng do lỗ hổng buffer (buffer hole)
+        // Xử lý tự động cứu khi video bị khựng do lỗ hổng buffer (buffer hole) hoặc khựng bộ giải mã GPU khi Slow-Mo
         if (ev.type === 'waiting' || ev.type === 'stalled') {
           if (!video.paused) {
             if (stallTimer) window.clearTimeout(stallTimer);
+            const delayMs = !isLiveRef.current && video.playbackRate < 1.0 ? 600 : 1000;
             stallTimer = window.setTimeout(() => {
               if (!video.paused && video.readyState < 3) {
                 if (!isLiveRef.current) {
-                  // Khi xem lại hoặc slow-motion (0.25x, 0.5x), TUYỆT ĐỐI KHÔNG nhảy cóc để không bị rớt frame
+                  // Khi xem lại hoặc slow-motion (0.1x-0.5x), TUYỆT ĐỐI KHÔNG nhảy cóc currentTime để không rớt frame,
+                  // nhưng VẪN chủ động đánh thức HLS loader + gọi lại play() để thoát kẹt GPU/buffer!
                   if (video.playbackRate < 1.0) {
+                    try {
+                      hlsRef.current?.startLoad(video.currentTime);
+                    } catch {}
+                    video.playbackRate = playbackRateRef.current;
+                    video.play().catch(() => {});
                     return;
                   }
                   // Kiểm tra xem currentTime có đang nằm trong vùng đã nạp buffer hay không;
@@ -2650,7 +2707,7 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
                   }
                 }
               }
-            }, 1000);
+            }, delayMs);
           }
         } else if (ev.type === 'playing' || ev.type === 'canplay') {
           if (stallTimer) {
@@ -3267,6 +3324,7 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
 
     const v = replayVideoRef.current;
     if (!v) return;
+    lastManualPauseAtRef.current = Date.now();
     setIsPlaying(false);
     v.pause();
     const currentFrozen = frozenTimelineRef.current ?? frozenTimeline;
@@ -3315,6 +3373,7 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
       setIsPlaying(false);
       const v = replayVideoRef.current;
       if (v) {
+        lastManualPauseAtRef.current = Date.now();
         v.muted = true;
         v.currentTime = hlsLiveEdge;
         v.pause();
@@ -3328,6 +3387,7 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
       v.play().catch(() => {});
       setIsPlaying(true);
     } else {
+      lastManualPauseAtRef.current = Date.now();
       v.pause();
       setIsPlaying(false);
     }
@@ -3958,7 +4018,8 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
             inset: 0,
             imageRendering: 'auto' as any,
             willChange: 'transform',
-            filter: (!isMobileDevice && isSharpBoost) ? 'contrast(1.15) brightness(1.1) saturate(1.05)' : 'none'
+            // Tắt CSS filter khi Fullscreen + bật ROI AI để tránh nghẽn GPU DirectComposition lúc chụp Slow-Mo
+            filter: (!isMobileDevice && isSharpBoost && !(isFullscreen && sniperEnabled)) ? 'contrast(1.15) brightness(1.1) saturate(1.05)' : 'none'
           }}
           playsInline
           muted={isLive ? true : (isMuted || playbackRate !== 1.0)}
@@ -3974,7 +4035,7 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
               transform: `scaleX(${isFlipped ? -1 : 1}) rotate(${rotation}deg) scale(${rotation % 180 === 0 ? 1 : (sourceIsPortrait ? 16 / 9 : 9 / 16)}) translateZ(0)`,
               position: 'absolute',
               inset: 0,
-              filter: (!isMobileDevice && isSharpBoost) ? 'contrast(1.15) brightness(1.1) saturate(1.05)' : 'none'
+              filter: (!isMobileDevice && isSharpBoost && !(isFullscreen && sniperEnabled)) ? 'contrast(1.15) brightness(1.1) saturate(1.05)' : 'none'
             }}
           />
         )}
@@ -4016,7 +4077,7 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
               transition: 'transform 0.1s ease-out',
               imageRendering: 'auto' as any,
               willChange: 'transform',
-              filter: (!isMobileDevice && isSharpBoost && isLive) ? 'contrast(1.15) brightness(1.1) saturate(1.05)' : 'none'
+              filter: (!isMobileDevice && isSharpBoost && isLive && !(isFullscreen && sniperEnabled)) ? 'contrast(1.15) brightness(1.1) saturate(1.05)' : 'none'
             }}
             playsInline
             muted={isMuted}
