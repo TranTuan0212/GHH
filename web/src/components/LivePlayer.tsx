@@ -453,6 +453,7 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
   onToggleSniperRef.current = onToggleSniper;
   const rotationRef = useRef<number>(rotation);
   rotationRef.current = rotation;
+  const sourceIsPortraitRef = useRef<boolean>(true);
   const stepFpsRef = useRef<60 | 120>(stepFps);
   stepFpsRef.current = stepFps;
   const isSharpBoostRef = useRef<boolean>(isSharpBoost);
@@ -593,43 +594,80 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
       const dispW = rot % 180 === 0 ? vw : vh;
       const dispH = rot % 180 === 0 ? vh : vw;
 
-      // Fast-path cho Sniper ROI khi không xoay/lật: cắt trực tiếp từ video/bitmap (KHÔNG cấp phát canvas 1080p thừa!)
-      if (mode === 'sniper' && rot === 0 && !isFlippedRef.current) {
+      // Hàm tính vùng cắt ROI khớp 1:1 từng pixel với khung ô xanh đang hiển thị trên trình duyệt
+      // (bám đúng trình tự CSS: object-contain trên kích thước GỐC vw×vh -> rotate -> scale(cssScale), giao trực tiếp với ô xanh!)
+      const computeExactCropBox = (): { sx: number; sy: number; sw: number; sh: number } => {
         const container = videoContainerRef.current;
         const rect = container?.getBoundingClientRect();
-        let normX = 0.5;
-        let normY = 0.5;
-        let natBoxW = Math.min(vw, Math.max(220, Math.round(vw * 0.28)));
-        let natBoxH = natBoxW;
-
-        if (rect && rect.width > 0 && rect.height > 0) {
-          const containerRatio = rect.width / rect.height;
-          const videoRatio = vw / vh;
-          let actualRenderW = rect.width;
-          let actualRenderH = rect.height;
-          if (videoRatio > containerRatio) {
-            actualRenderH = rect.width / videoRatio;
-          } else {
-            actualRenderW = rect.height * videoRatio;
-          }
-          const offsetX = (rect.width - actualRenderW) / 2;
-          const offsetY = (rect.height - actualRenderH) / 2;
-          const cx = cursorInContainer ? cursorInContainer.x : rect.width / 2;
-          const cy = cursorInContainer ? cursorInContainer.y : rect.height / 2;
-          normX = Math.max(0.02, Math.min(0.98, (cx - offsetX) / Math.max(1, actualRenderW)));
-          normY = Math.max(0.02, Math.min(0.98, (cy - offsetY) / Math.max(1, actualRenderH)));
-
-          const boxW = sniperBoxWidthRef.current;
-          const boxH = sniperBoxHeightRef.current;
-          natBoxW = Math.max(120, Math.min(vw, Math.round((boxW / Math.max(1, actualRenderW)) * vw)));
-          natBoxH = Math.max(120, Math.min(vh, Math.round((boxH / Math.max(1, actualRenderH)) * vh)));
+        if (!rect || rect.width <= 0 || rect.height <= 0) {
+          const fw = Math.min(dispW, Math.max(64, Math.round(dispW * 0.28)));
+          const fh = Math.min(dispH, Math.max(64, Math.round(dispH * 0.28)));
+          return {
+            sx: Math.max(0, Math.round((dispW - fw) / 2)),
+            sy: Math.max(0, Math.round((dispH - fh) / 2)),
+            sw: fw,
+            sh: fh
+          };
         }
 
-        const sx = Math.max(0, Math.min(vw - natBoxW, Math.round(normX * vw - natBoxW / 2)));
-        const sy = Math.max(0, Math.min(vh - natBoxH, Math.round(normY * vh - natBoxH / 2)));
-        const sw = Math.min(natBoxW, vw - sx);
-        const sh = Math.min(natBoxH, vh - sy);
+        // Bước 1: Kích thước thực của <video class="object-contain"> TRƯỚC khi CSS transform (theo vw×vh gốc!)
+        const containerRatio = rect.width / rect.height;
+        const rawRatio = vw / vh;
+        let preW = rect.width;
+        let preH = rect.height;
+        if (rawRatio > containerRatio) {
+          preH = rect.width / rawRatio;
+        } else {
+          preW = rect.height * rawRatio;
+        }
 
+        // Bước 2: Sau rotate(rot) + scale(cssScale) đúng hệt dòng style transform của <video>
+        const isQuarterTurn = rot % 180 !== 0;
+        const cssScale = isQuarterTurn ? (sourceIsPortraitRef.current ? 16 / 9 : 9 / 16) : 1;
+        const actualRenderW = (isQuarterTurn ? preH : preW) * cssScale;
+        const actualRenderH = (isQuarterTurn ? preW : preH) * cssScale;
+        const offsetX = (rect.width - actualRenderW) / 2;
+        const offsetY = (rect.height - actualRenderH) / 2;
+
+        // Bước 3: 4 cạnh khung ô xanh trong tọa độ container -> chiếu 1:1 sang tọa độ pixel ảnh hiển thị [0..dispW]×[0..dispH]
+        const boxW = sniperBoxWidthRef.current;
+        const boxH = sniperBoxHeightRef.current;
+        const cx = cursorInContainer ? cursorInContainer.x : rect.width / 2;
+        const cy = cursorInContainer ? cursorInContainer.y : rect.height / 2;
+
+        const scaleX = dispW / Math.max(1, actualRenderW);
+        const scaleY = dispH / Math.max(1, actualRenderH);
+
+        let ix1 = Math.max(0, Math.min(dispW, Math.round((cx - boxW / 2 - offsetX) * scaleX)));
+        let iy1 = Math.max(0, Math.min(dispH, Math.round((cy - boxH / 2 - offsetY) * scaleY)));
+        let ix2 = Math.max(0, Math.min(dispW, Math.round((cx + boxW / 2 - offsetX) * scaleX)));
+        let iy2 = Math.max(0, Math.min(dispH, Math.round((cy + boxH / 2 - offsetY) * scaleY)));
+
+        // Nếu người dùng lỡ bấm hẳn ra ngoài viền đen (không giao với video), kẹp nhẹ tâm vào mép gần nhất để không trả ảnh rỗng
+        if (ix2 - ix1 < 24 || iy2 - iy1 < 24) {
+          const clampedCx = Math.max(offsetX, Math.min(offsetX + actualRenderW, cx));
+          const clampedCy = Math.max(offsetY, Math.min(offsetY + actualRenderH, cy));
+          const natW = Math.max(32, Math.min(dispW, Math.round(boxW * scaleX)));
+          const natH = Math.max(32, Math.min(dispH, Math.round(boxH * scaleY)));
+          const centerX = (clampedCx - offsetX) * scaleX;
+          const centerY = (clampedCy - offsetY) * scaleY;
+          ix1 = Math.max(0, Math.min(dispW - natW, Math.round(centerX - natW / 2)));
+          iy1 = Math.max(0, Math.min(dispH - natH, Math.round(centerY - natH / 2)));
+          ix2 = Math.min(dispW, ix1 + natW);
+          iy2 = Math.min(dispH, iy1 + natH);
+        }
+
+        return {
+          sx: ix1,
+          sy: iy1,
+          sw: Math.max(16, ix2 - ix1),
+          sh: Math.max(16, iy2 - iy1)
+        };
+      };
+
+      // Fast-path cho Sniper ROI khi không xoay/lật: cắt trực tiếp từ video/bitmap (KHÔNG cấp phát canvas 1080p thừa!)
+      if (mode === 'sniper' && rot === 0 && !isFlippedRef.current) {
+        const { sx, sy, sw, sh } = computeExactCropBox();
         const roiCanvas = document.createElement('canvas');
         roiCanvas.width = sw;
         roiCanvas.height = sh;
@@ -672,49 +710,7 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
         return { canvas: fullCanvas, cropW: dispW, cropH: dispH };
       }
 
-      // Sniper ROI crop around cursor position (exact native resolution, accounts for letterbox/pillarbox + 90°/270° CSS scale!)
-      const container = videoContainerRef.current;
-      const rect = container?.getBoundingClientRect();
-      let normX = 0.5;
-      let normY = 0.5;
-      let natBoxW = Math.min(dispW, Math.max(220, Math.round(dispW * 0.28)));
-      let natBoxH = natBoxW;
-
-      if (rect && rect.width > 0 && rect.height > 0) {
-        const containerRatio = rect.width / rect.height;
-        const videoRatio = dispW / dispH;
-        const isPort = vh > vw;
-        const cssScale = rot % 180 === 0 ? 1 : (isPort ? 16 / 9 : 9 / 16);
-        let actualRenderW = rect.width;
-        let actualRenderH = rect.height;
-        if (videoRatio > containerRatio) {
-          actualRenderW = rect.width * cssScale;
-          actualRenderH = (rect.width / videoRatio) * cssScale;
-        } else {
-          actualRenderH = rect.height * cssScale;
-          actualRenderW = (rect.height * videoRatio) * cssScale;
-        }
-        const offsetX = (rect.width - actualRenderW) / 2;
-        const offsetY = (rect.height - actualRenderH) / 2;
-
-        const cx = cursorInContainer ? cursorInContainer.x : rect.width / 2;
-        const cy = cursorInContainer ? cursorInContainer.y : rect.height / 2;
-        normX = Math.max(0.02, Math.min(0.98, (cx - offsetX) / Math.max(1, actualRenderW)));
-        normY = Math.max(0.02, Math.min(0.98, (cy - offsetY) / Math.max(1, actualRenderH)));
-
-        const boxW = sniperBoxWidthRef.current;
-        const boxH = sniperBoxHeightRef.current;
-        natBoxW = Math.max(120, Math.min(dispW, Math.round((boxW / Math.max(1, actualRenderW)) * dispW)));
-        natBoxH = Math.max(120, Math.min(dispH, Math.round((boxH / Math.max(1, actualRenderH)) * dispH)));
-      }
-
-      const centerPxX = normX * dispW;
-      const centerPxY = normY * dispH;
-      const sx = Math.max(0, Math.min(dispW - natBoxW, Math.round(centerPxX - natBoxW / 2)));
-      const sy = Math.max(0, Math.min(dispH - natBoxH, Math.round(centerPxY - natBoxH / 2)));
-      const sw = Math.min(natBoxW, dispW - sx);
-      const sh = Math.min(natBoxH, dispH - sy);
-
+      const { sx, sy, sw, sh } = computeExactCropBox();
       const roiCanvas = document.createElement('canvas');
       roiCanvas.width = sw;
       roiCanvas.height = sh;
@@ -1537,6 +1533,7 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
     setFrozenTimeline(next);
   };
   const [sourceIsPortrait, setSourceIsPortrait] = useState(true);
+  sourceIsPortraitRef.current = sourceIsPortrait;
   const [liveElapsedSeconds, setLiveElapsedSeconds] = useState<number>(0);
 
   // Bộ đếm thời gian thực khi đang phát Live (YouTube-style timeline)

@@ -380,7 +380,7 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
                 >
                   <div className="relative w-full h-14 bg-black flex items-center justify-center overflow-hidden">
                     {thumbSrc ? (
-                      <img src={thumbSrc} alt={`#${idx + 1}`} className="w-full h-full object-cover" />
+                      <img src={thumbSrc} alt={`#${idx + 1}`} className="w-full h-full object-contain bg-black" />
                     ) : (
                       <span className="text-lg font-black text-amber-300">
                         {item.status === 'hidden' ? '?' : '—'}
@@ -478,43 +478,45 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
         <div className="relative rounded-xl overflow-hidden bg-slate-950 border border-white/10 aspect-[16/9] max-h-[245px] flex items-center justify-center">
           {currentImgSrc ? (
             <>
-              <img
-                src={currentImgSrc}
-                alt="ROI Snapshot"
-                style={{ imageRendering: '-webkit-optimize-contrast' }}
-                className="w-full h-full object-contain select-none"
-              />
-              {/* Crisp SVG Bounding Box Overlay */}
-              {detectedCards.length > 0 && effectiveFrameIdx === (activeResult?.bestFrameIndex ?? 0) && (
-                <svg
-                  className="absolute inset-0 w-full h-full pointer-events-none"
-                  viewBox="0 0 100 100"
-                  preserveAspectRatio="none"
-                >
-                  {detectedCards.map((card, idx) => {
-                    const x = card.box.x1 * 100;
-                    const y = card.box.y1 * 100;
-                    const w = Math.max(2, (card.box.x2 - card.box.x1) * 100);
-                    const h = Math.max(2, (card.box.y2 - card.box.y1) * 100);
-                    const stroke =
-                      card.votes >= 3 ? '#10b981' : card.votes === 2 ? '#f59e0b' : '#38bdf8';
-                    return (
-                      <g key={`${card.code}-${idx}`}>
-                        <rect
-                          x={x}
-                          y={y}
-                          width={w}
-                          height={h}
-                          fill={card.votes >= 3 ? 'rgba(16,185,129,0.12)' : 'rgba(245,158,11,0.12)'}
-                          stroke={stroke}
-                          strokeWidth="0.9"
-                          rx="1.2"
-                        />
-                      </g>
-                    );
-                  })}
-                </svg>
-              )}
+              <div className="relative inline-flex max-w-full max-h-full items-center justify-center">
+                <img
+                  src={currentImgSrc}
+                  alt="ROI Snapshot"
+                  style={{ imageRendering: '-webkit-optimize-contrast' }}
+                  className="max-w-full max-h-[243px] w-auto h-auto block select-none"
+                />
+                {/* Crisp SVG Bounding Box Overlay bám đúng viền ảnh đã cắt (không tràn ra viền đen!) */}
+                {detectedCards.length > 0 && !viewingFilmstripFrame && effectiveFrameIdx === (activeResult?.bestFrameIndex ?? 0) && (
+                  <svg
+                    className="absolute inset-0 w-full h-full pointer-events-none"
+                    viewBox="0 0 100 100"
+                    preserveAspectRatio="none"
+                  >
+                    {detectedCards.map((card, idx) => {
+                      const x = card.box.x1 * 100;
+                      const y = card.box.y1 * 100;
+                      const w = Math.max(2, (card.box.x2 - card.box.x1) * 100);
+                      const h = Math.max(2, (card.box.y2 - card.box.y1) * 100);
+                      const stroke =
+                        card.votes >= 3 ? '#10b981' : card.votes === 2 ? '#f59e0b' : '#38bdf8';
+                      return (
+                        <g key={`${card.code}-${idx}`}>
+                          <rect
+                            x={x}
+                            y={y}
+                            width={w}
+                            height={h}
+                            fill={card.votes >= 3 ? 'rgba(16,185,129,0.12)' : 'rgba(245,158,11,0.12)'}
+                            stroke={stroke}
+                            strokeWidth="0.9"
+                            rx="1.2"
+                          />
+                        </g>
+                      );
+                    })}
+                  </svg>
+                )}
+              </div>
 
               {/* Corner Badges over Snapshot */}
               <div className="absolute top-2 left-2 flex flex-wrap items-center gap-1 max-w-[78%]">
@@ -905,7 +907,7 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
                       }`}
                       title={`Mốc ${tsLabel} • Độ nét ${Math.round(f.sharpness)} — Bấm để phóng to & đọc lại khung này`}
                     >
-                      <img src={f.src} alt={tsLabel} className="w-full h-12 object-cover bg-black" />
+                      <img src={f.src} alt={tsLabel} className="w-full h-12 object-contain bg-black" />
                       <div className="px-1 py-0.5 bg-slate-950/95 flex items-center justify-between text-[9px] font-mono">
                         <span className="text-slate-300">{tsLabel}</span>
                         <span className="text-cyan-300 font-bold">{Math.round(f.sharpness)}</span>
@@ -937,7 +939,7 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
                           : 'border-white/10 hover:border-white/30'
                       }`}
                     >
-                      <img src={src} alt={tsLabel} className="w-full h-14 object-cover bg-black" />
+                      <img src={src} alt={tsLabel} className="w-full h-14 object-contain bg-black" />
                       <div className="absolute top-0.5 left-0.5 px-1 py-0.2 rounded bg-black/80 text-[9px] font-mono text-white">
                         {isBest ? `★ ${tsLabel}` : tsLabel}
                       </div>
