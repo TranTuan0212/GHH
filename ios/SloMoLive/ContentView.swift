@@ -1578,6 +1578,12 @@ public class RoiSyncManager: ObservableObject {
                         let bias = (json["bias"] as? NSNumber)?.floatValue ?? 0.0
                         CameraManager.current?.setRemoteExposure(bias: bias)
                         self.showRemoteNoticeText("☀️ Web Bù Sáng: \(String(format: "%.1f", bias)) EV")
+
+                    case "zoom":
+                        let rawFactor = (json["factor"] as? NSNumber)?.doubleValue ?? 1.0
+                        let factor = CGFloat(max(1.0, min(8.0, rawFactor)))
+                        CameraManager.current?.setRemoteZoom(factor: factor)
+                        self.showRemoteNoticeText("🔍 Web Thu Phóng: \(String(format: "%.1fx", factor))")
                     default:
                         break
                     }

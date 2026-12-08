@@ -123,6 +123,9 @@ public class CameraManager: NSObject, ObservableObject {
     @Published public var exposureBiasLevel: Int = 1
     @Published public var exposureBiasText: String = "+0.7 EV ☀️"
 
+    /// Mức thu phóng ống kính camera hiện tại (1.0x - 6.0x, điều khiển từ xa từ Web hoặc trực tiếp)
+    @Published public var currentZoomFactor: CGFloat = 1.0
+
     /// Thông số chi tiết hiển thị trực tiếp lên màn hình app để đối chiếu (iPhone 13 vs 14 Pro Max)
     @Published public var debugFormatInfo: String = ""
     @Published public var debugColorInfo: String = ""
@@ -1262,6 +1265,7 @@ public class CameraManager: NSObject, ObservableObject {
                 }
                 DispatchQueue.main.async {
                     self.cameraPosition = newPosition
+                    self.currentZoomFactor = 1.0
                     completion?(true)
                 }
             } catch {
@@ -1379,6 +1383,35 @@ public class CameraManager: NSObject, ObservableObject {
                 print("[CameraManager] ☀️ Đã chỉnh bù sáng từ xa: \(String(format: "%.1f", clamped)) EV")
             } catch {
                 print("[CameraManager] Không thể lock device để chỉnh Exposure: \(error)")
+            }
+        }
+    }
+
+    /// Điều khiển thu phóng ống kính / cảm biến (videoZoomFactor) từ xa qua Web
+    public func setRemoteZoom(factor: CGFloat) {
+        sessionQueue.async { [weak self] in
+            guard let self = self, let device = self.videoDeviceInput?.device else { return }
+            do {
+                try device.lockForConfiguration()
+                defer { device.unlockForConfiguration() }
+                let minZoom = max(CGFloat(1.0), device.minAvailableVideoZoomFactor)
+                let formatMax = device.activeFormat.videoMaxZoomFactor
+                let maxZoom = min(min(device.maxAvailableVideoZoomFactor, formatMax), CGFloat(8.0))
+                let clamped = max(minZoom, min(factor, maxZoom))
+                if device.isRampingVideoZoom {
+                    device.cancelVideoZoomRamp()
+                }
+                if abs(device.videoZoomFactor - clamped) > 0.02 {
+                    device.ramp(toVideoZoomFactor: clamped, withRate: 14.0)
+                } else {
+                    device.videoZoomFactor = clamped
+                }
+                DispatchQueue.main.async {
+                    self.currentZoomFactor = clamped
+                }
+                print("[CameraManager] 🔍 Đã thu phóng camera từ xa: \(String(format: "%.1fx", clamped)) (range \(String(format: "%.1f", minZoom))..\(String(format: "%.1f", maxZoom)))")
+            } catch {
+                print("[CameraManager] Không thể lock device để thu phóng Zoom: \(error)")
             }
         }
     }

@@ -241,8 +241,12 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
   // Bước nhảy frame: 60 FPS (~16.6ms) hoặc 120 FPS (~8.3ms)
   const [stepFps, setStepFps] = useState<60 | 120>(120);
 
-  // Remote Camera Control (Tap-to-Focus, Exposure Bias)
+  // Remote Camera Control (Tap-to-Focus, Exposure Bias, Optical/Sensor Zoom)
   const [remoteExposure, setRemoteExposure] = useState<number>(0.0);
+  const [remoteZoom, setRemoteZoom] = useState<number>(1.0);
+  const remoteZoomRef = useRef<number>(1.0);
+  remoteZoomRef.current = remoteZoom;
+  const zoomEmitTimerRef = useRef<number | null>(null);
   const [remoteFocusPoint, setRemoteFocusPoint] = useState<{ x: number; y: number } | null>(null);
   const focusTimeoutRef = useRef<number | null>(null);
   const isFlippedRef = useRef(isFlipped);
@@ -1174,6 +1178,10 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
       if (data.action === 'exposure' && typeof data.bias === 'number') {
         setRemoteExposure(data.bias);
       }
+      if (data.action === 'zoom' && typeof data.factor === 'number' && Number.isFinite(data.factor)) {
+        const clamped = Math.max(1.0, Math.min(6.0, Math.round(data.factor * 10) / 10));
+        setRemoteZoom(clamped);
+      }
       if (data.action === 'focus' && typeof data.x === 'number' && typeof data.y === 'number') {
         const container = videoContainerRef.current;
         if (container) {
@@ -1311,6 +1319,45 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
     const label = bias > 0 ? `+${bias} EV` : `${bias} EV`;
     showModeNotice('live', `ĐỘ SÁNG ${label}`, `Đã chỉnh bù sáng camera iPhone ${label}`, '');
   };
+
+  const emitRemoteZoom = (factor: number) => {
+    const targetRoom = roomId || stream?.userId || stream?.streamKey || '';
+    if (socket) {
+      socket.emit('camera_control', { roomId: targetRoom, action: 'zoom', factor });
+    }
+  };
+
+  const handleSetRemoteZoom = (factor: number, throttle = false) => {
+    const clamped = Math.max(1.0, Math.min(6.0, Math.round(factor * 10) / 10));
+    setRemoteZoom(clamped);
+    remoteZoomRef.current = clamped;
+    if (!throttle) {
+      if (zoomEmitTimerRef.current) {
+        window.clearTimeout(zoomEmitTimerRef.current);
+        zoomEmitTimerRef.current = null;
+      }
+      emitRemoteZoom(clamped);
+      return;
+    }
+    if (zoomEmitTimerRef.current) {
+      window.clearTimeout(zoomEmitTimerRef.current);
+    }
+    zoomEmitTimerRef.current = window.setTimeout(() => {
+      zoomEmitTimerRef.current = null;
+      emitRemoteZoom(remoteZoomRef.current);
+    }, 60);
+  };
+
+  const handleSetRemoteZoomRef = useRef(handleSetRemoteZoom);
+  handleSetRemoteZoomRef.current = handleSetRemoteZoom;
+
+  useEffect(() => {
+    return () => {
+      if (zoomEmitTimerRef.current) {
+        window.clearTimeout(zoomEmitTimerRef.current);
+      }
+    };
+  }, []);
 
   // Vị trí & kích thước tuỳ chỉnh của màn hình nhỏ PiP Live (tính theo % x, y từ góc trên-trái và width theo pixel)
   const [pipPos, setPipPos] = useState<{ xPercent: number; yPercent: number } | null>(null);
@@ -3456,6 +3503,18 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
       return;
     }
 
+    if (isLiveRef.current && (e.key === '+' || e.key === '=')) {
+      e.preventDefault();
+      handleSetRemoteZoomRef.current(remoteZoomRef.current + 0.2);
+      return;
+    }
+
+    if (isLiveRef.current && e.key === '-') {
+      e.preventDefault();
+      handleSetRemoteZoomRef.current(remoteZoomRef.current - 0.2);
+      return;
+    }
+
     if (e.key === 'Escape' && isFullscreen) {
       e.preventDefault();
       toggleFullscreen();
@@ -3903,11 +3962,13 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
           </div>
         )}
 
-        {/* Cụm Điều Khiển Camera iPhone Từ Xa (PTZ Toolbar) - Chỉ hiện khi đang xem Live */}
+        {/* Cụm Điều Khiển Camera iPhone Từ Xa (PTZ Toolbar: Sáng, Thu Phóng Zoom, Lấy Nét) - Chỉ hiện khi đang xem Live */}
         {isLive && (
           <div
             data-ptz-toolbar="true"
-            className="absolute top-3 right-3 z-40 flex flex-col items-end space-y-1 pointer-events-auto"
+            onClick={(e) => e.stopPropagation()}
+            onMouseDown={(e) => e.stopPropagation()}
+            className={`absolute ${isFullscreen ? 'top-16' : 'top-3'} right-3 z-40 flex flex-col items-end space-y-1 pointer-events-auto`}
           >
             <div className="flex items-center space-x-1 bg-slate-950/85 backdrop-blur-md px-2 py-1 rounded-xl border border-white/20 shadow-2xl">
               {/* Exposure Buttons: -0.5, 0, +0.5, +1.0 */}
@@ -3955,10 +4016,92 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
               </button>
             </div>
 
+            {/* Thanh Thu Phóng Ống Kính Camera iPhone Từ Xa (1x -> 6x) */}
+            <div className="flex flex-wrap items-center justify-end gap-1 bg-slate-950/85 backdrop-blur-md px-2 py-1 rounded-xl border border-cyan-500/30 shadow-2xl">
+              <span className="text-[10px] text-cyan-300 font-bold flex items-center mr-0.5">
+                <ZoomIn className="w-3 h-3 mr-0.5 text-cyan-400" />
+                ZOOM:
+              </span>
+              {[1, 1.5, 2, 3, 4, 5].map((z) => {
+                const isActive = Math.abs(remoteZoom - z) < 0.05;
+                return (
+                  <button
+                    key={z}
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleSetRemoteZoom(z);
+                    }}
+                    className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-bold transition-all cursor-pointer ${
+                      isActive
+                        ? 'bg-cyan-500 text-slate-950 shadow-md shadow-cyan-500/50 ring-1 ring-cyan-300 font-black'
+                        : 'bg-slate-800/80 hover:bg-slate-700 text-slate-300'
+                    }`}
+                    title={`Thu phóng camera iPhone ${z}x`}
+                  >
+                    {z}x
+                  </button>
+                );
+              })}
+
+              <span className="w-px h-3.5 bg-white/20 mx-0.5" />
+
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleSetRemoteZoom(remoteZoom - 0.2);
+                }}
+                disabled={remoteZoom <= 1.0}
+                className="w-5 h-5 rounded bg-slate-800/90 hover:bg-slate-700 disabled:opacity-40 text-white font-mono text-xs font-black flex items-center justify-center cursor-pointer"
+                title="Thu nhỏ camera iPhone (-0.2x, phím -)"
+              >
+                −
+              </button>
+              <input
+                type="range"
+                min={1}
+                max={6}
+                step={0.1}
+                value={remoteZoom}
+                onChange={(e) => handleSetRemoteZoom(parseFloat(e.target.value), true)}
+                onClick={(e) => e.stopPropagation()}
+                className="w-16 sm:w-20 h-1.5 accent-cyan-400 cursor-pointer"
+                title={`Kéo chỉnh mức thu phóng camera iPhone (${remoteZoom.toFixed(1)}x)`}
+              />
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleSetRemoteZoom(remoteZoom + 0.2);
+                }}
+                disabled={remoteZoom >= 6.0}
+                className="w-5 h-5 rounded bg-slate-800/90 hover:bg-slate-700 disabled:opacity-40 text-white font-mono text-xs font-black flex items-center justify-center cursor-pointer"
+                title="Phóng to camera iPhone (+0.2x, phím +)"
+              >
+                +
+              </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleSetRemoteZoom(1.0);
+                }}
+                className={`px-1.5 py-0.5 rounded font-mono text-[10px] font-black border transition-all cursor-pointer ${
+                  remoteZoom > 1.01
+                    ? 'bg-cyan-500/20 border-cyan-400/50 text-cyan-200 hover:bg-cyan-500/35'
+                    : 'bg-slate-900 border-white/10 text-slate-400'
+                }`}
+                title="Bấm để đưa thu phóng camera iPhone về 1.0x"
+              >
+                {remoteZoom.toFixed(1)}x
+              </button>
+            </div>
+
             <div className="text-[9px] text-slate-400/90 font-medium bg-black/60 backdrop-blur px-2 py-0.5 rounded-md pointer-events-none border border-white/5">
               {sniperEnabled
-                ? '🎯 ROI Bám Chuột BẬT: Click video để chụp AI (nhấn R để lấy nét)'
-                : '💡 Chạm vào bàn Live để lấy nét điểm đó'}
+                ? '🎯 ROI Bám Chuột BẬT: Click video để chụp AI (phím R lấy nét, +/- thu phóng)'
+                : '💡 Chạm vào bàn Live để lấy nét điểm đó (phím +/- thu phóng camera)'}
             </div>
           </div>
         )}
