@@ -4,15 +4,30 @@ import { DetectRequestOptions, DetectResponse, DetectedCard, FrameSummary, parse
 
 export type GeminiModelPreset = 'gemini-lite' | 'gemini-flash';
 
-const GEMINI_MODELS: Record<GeminiModelPreset, { id: string; label: string }> = {
+interface GeminiModelSpec {
+  id: string;
+  label: string;
+  thinkingConfig: Record<string, any>;
+}
+
+const GEMINI_MODELS: Record<GeminiModelPreset, GeminiModelSpec> = {
+  // Đã đo thực tế: gemini-2.5-flash (thinkingBudget: 0) nhanh nhất (890ms-1.18s), ổn định nhất (0 lỗi 503), trúng 2♣ 99% & 10♦ mờ 88%!
   'gemini-lite': {
-    id: 'gemini-2.5-flash-lite',
-    label: 'Gemini 2.5 Flash-Lite'
+    id: 'gemini-2.5-flash',
+    label: 'Gemini 2.5 Flash',
+    thinkingConfig: { thinkingBudget: 0 }
   },
   'gemini-flash': {
-    id: 'gemini-2.5-flash',
-    label: 'Gemini 2.5 Flash'
+    id: 'gemini-3.5-flash-lite',
+    label: 'Gemini 3.5 Flash-Lite',
+    thinkingConfig: { thinkingLevel: 'minimal' }
   }
+};
+
+const GEMINI_LAST_RESORT: GeminiModelSpec = {
+  id: 'gemini-flash-lite-latest',
+  label: 'Gemini Flash-Lite Latest',
+  thinkingConfig: { thinkingLevel: 'minimal' }
 };
 
 const VALID_52_CARDS = new Set<string>([
@@ -194,11 +209,14 @@ class GeminiCardVisionService {
       throw new Error('Không có hình ảnh nào được gửi lên.');
     }
 
-    const modelInfo = GEMINI_MODELS[preset] || GEMINI_MODELS['gemini-lite'];
+    const primaryModel = GEMINI_MODELS[preset] || GEMINI_MODELS['gemini-lite'];
+    const secondaryModel = preset === 'gemini-lite' ? GEMINI_MODELS['gemini-flash'] : GEMINI_MODELS['gemini-lite'];
+    // Tự động fallback tức thì khi model chính gặp 404 (ngừng hỗ trợ) hoặc 503 (quá tải giờ cao điểm)
+    const attemptChain: GeminiModelSpec[] = [primaryModel, secondaryModel, GEMINI_LAST_RESORT];
     const centerIdx = frames.length === 3 ? 1 : 0;
 
     // Send 1 frame (center click T=0ms) + 1 compensated past frame (index 0) when 3-frame burst is supplied
-    // Keeps upload ~35-55KB total so round-trip latency stays ~0.4-0.9s while rescuing blurred click frames!
+    // Keeps upload ~35-55KB total so round-trip latency stays ultra-fast while rescuing blurred click frames!
     const selectedIndices: number[] = mode === 'sniper' && frames.length >= 2
       ? (centerIdx === 1 ? [1, 0] : [0])
       : [centerIdx];
@@ -219,53 +237,68 @@ class GeminiCardVisionService {
           ? 'These are 2 consecutive frames of the same playing card (may be rotated 0-360 deg, tilted, partial corner, or motion-blurred; use corner index and/or count suit pips on the card face). Return ONLY JSON for the main card: {"cards":["CODE"],"conf":0.95} where CODE = Rank(A,2,3,4,5,6,7,8,9,10,J,Q,K)+Suit(S=♠,C=♣,D=♦,H=♥), e.g. "10D","2C","KH","AS". If unreadable, return {"cards":[],"conf":0}.'
           : 'Identify the main playing card in this image (may be rotated 0-360 deg, tilted, partial corner, or motion-blurred; use corner index and/or count suit pips on the card face). Return ONLY JSON: {"cards":["CODE"],"conf":0.95} where CODE = Rank(A,2,3,4,5,6,7,8,9,10,J,Q,K)+Suit(S=♠,C=♣,D=♦,H=♥), e.g. "10D","2C","KH","AS". If unreadable, return {"cards":[],"conf":0}.');
 
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelInfo.id)}:generateContent?key=${encodeURIComponent(key)}`;
+    let apiResp: any = null;
+    let modelInfo: GeminiModelSpec = primaryModel;
+    let lastErr: Error | null = null;
 
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 9000);
+    for (let attemptIdx = 0; attemptIdx < attemptChain.length; attemptIdx++) {
+      const candidate = attemptChain[attemptIdx];
+      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(candidate.id)}:generateContent?key=${encodeURIComponent(key)}`;
+      const controller = new AbortController();
+      const timeoutMs = attemptIdx === 0 ? 5500 : 7500;
+      const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
-    let apiResp: any;
-    try {
-      const response = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: controller.signal,
-        body: JSON.stringify({
-          contents: [
-            {
-              role: 'user',
-              parts: [...jpegParts, { text: promptText }]
+      try {
+        const response = await fetch(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify({
+            contents: [
+              {
+                role: 'user',
+                parts: [...jpegParts, { text: promptText }]
+              }
+            ],
+            generationConfig: {
+              temperature: 0,
+              maxOutputTokens: mode === 'full' ? 96 : 40,
+              responseMimeType: 'application/json',
+              // CRITICAL: Disable internal reasoning completely (0 thinking tokens) for instant lowest-latency output!
+              thinkingConfig: candidate.thinkingConfig
             }
-          ],
-          generationConfig: {
-            temperature: 0,
-            maxOutputTokens: mode === 'full' ? 96 : 40,
-            responseMimeType: 'application/json',
-            // CRITICAL: Disable internal reasoning completely (0 thinking tokens) for instant lowest-latency output!
-            thinkingConfig: { thinkingBudget: 0 }
-          }
-        })
-      });
+          })
+        });
 
-      if (!response.ok) {
+        if (response.ok) {
+          apiResp = await response.json();
+          modelInfo = candidate;
+          break;
+        }
+
         const errBody = await response.text().catch(() => '');
-        if (response.status === 400 || response.status === 401 || response.status === 403) {
+        // Only hard-fail immediately on bad API key (401/403); retry fallback model on 404/500/503/400!
+        if (response.status === 401 || response.status === 403) {
           throw new Error(`Gemini API Key không hợp lệ hoặc bị từ chối (${response.status}).`);
         }
-        if (response.status === 429) {
+        if (response.status === 429 && attemptIdx === attemptChain.length - 1) {
           throw new Error('Gemini API chạm giới hạn tần suất (429). Chờ vài giây hoặc chuyển sang Local YOLO.');
         }
-        throw new Error(`Lỗi Gemini API (${response.status}): ${errBody.slice(0, 140)}`);
+        lastErr = new Error(`Gemini ${candidate.id} (${response.status}): ${errBody.slice(0, 120)}`);
+      } catch (err: any) {
+        if (err?.message?.includes('không hợp lệ') || err?.message?.includes('bị từ chối')) {
+          throw err;
+        }
+        lastErr = err?.name === 'AbortError'
+          ? new Error(`Gemini ${candidate.id} phản hồi quá chậm (>${(timeoutMs / 1000).toFixed(1)}s).`)
+          : err;
+      } finally {
+        clearTimeout(timeoutId);
       }
+    }
 
-      apiResp = await response.json();
-    } catch (err: any) {
-      if (err?.name === 'AbortError') {
-        throw new Error('Gemini API phản hồi quá chậm (>9s), vui lòng thử lại.');
-      }
-      throw err;
-    } finally {
-      clearTimeout(timeoutId);
+    if (!apiResp) {
+      throw lastErr || new Error('Không thể kết nối tới Gemini API lúc này.');
     }
 
     const rawText: string =

@@ -259,7 +259,7 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
                 }`}>
                   <span className={`w-1.5 h-1.5 rounded-full ${geminiConfigured ? 'bg-violet-400 animate-pulse' : 'bg-amber-400'}`} />
                   {geminiConfigured
-                    ? (aiEngine === 'gemini-lite' ? 'Gemini 2.5 Lite • 0-Think' : 'Gemini 2.5 Flash • 0-Think')
+                    ? (aiEngine === 'gemini-lite' ? 'Gemini 2.5 Flash • 0-Think' : 'Gemini 3.5 Lite • 0-Think')
                     : 'Chưa cài Key Gemini'}
                 </span>
               ) : aiStatus?.ready ? (
@@ -299,10 +299,10 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
                     ? 'bg-gradient-to-r from-violet-600 to-indigo-600 text-white shadow'
                     : 'text-slate-400 hover:text-white'
                 }`}
-                title="Gemini 2.5 Flash-Lite (thinkingBudget=0): Nhận ảnh ra lá bài ngay (~0.4-0.8s, 0% CPU VPS, đọc cả bài mờ/xoay 360°)"
+                title="Gemini 2.5 Flash (thinkingBudget=0): Nhanh & ổn định nhất (~0.9-1.2s, 0% CPU VPS, đọc cả bài mờ 10♦ & xoay 360°)"
               >
                 <Zap className="w-3 h-3" />
-                <span>Gemini Nhanh</span>
+                <span>Gemini 2.5</span>
               </button>
               <button
                 type="button"
@@ -312,10 +312,10 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
                     ? 'bg-gradient-to-r from-fuchsia-600 to-violet-600 text-white shadow'
                     : 'text-slate-400 hover:text-white'
                 }`}
-                title="Gemini 2.5 Flash (thinkingBudget=0): Chính xác tối đa cho bài mờ nặng / hở 1 góc (~0.6-1.2s)"
+                title="Gemini 3.5 Flash-Lite (thinkingLevel=minimal, tự dự phòng 2.5 Flash khi 503)"
               >
                 <Sparkles className="w-3 h-3" />
-                <span>Gemini Chuẩn</span>
+                <span>Gemini 3.5</span>
               </button>
               <button
                 type="button"
@@ -424,7 +424,7 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
               type="password"
               value={geminiKeyInput}
               onChange={(e) => setGeminiKeyInput(e.target.value)}
-              placeholder="Dán AIzaSy... từ aistudio.google.com/apikey"
+              placeholder="Dán API Key (AIza... hoặc AQ...) từ aistudio.google.com/apikey"
               className="flex-1 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-white/15 text-white font-mono text-[11px] focus:outline-none focus:border-violet-400"
               autoComplete="off"
             />
