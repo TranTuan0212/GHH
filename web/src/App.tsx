@@ -5,6 +5,7 @@ import {
   StreamSession,
   GpsLog,
   SplitLayoutMode,
+  AiEngineMode,
   AiStatusInfo,
   AiDetectResponse,
   AiDetectedCard,
@@ -84,6 +85,36 @@ export const App: React.FC = () => {
   const [pendingAiCount, setPendingAiCount] = useState<number>(0);
   const aiLoading = pendingAiCount > 0;
   const [aiError, setAiError] = useState<string | null>(null);
+  const [aiEngine, setAiEngineState] = useState<AiEngineMode>(() => {
+    try {
+      const saved = localStorage.getItem('server1_ai_engine') as AiEngineMode | null;
+      if (saved === 'gemini-lite' || saved === 'gemini-flash' || saved === 'local') return saved;
+    } catch {}
+    return 'local';
+  });
+  const handleSetAiEngine = useCallback((eng: AiEngineMode) => {
+    setAiEngineState(eng);
+    try { localStorage.setItem('server1_ai_engine', eng); } catch {}
+  }, []);
+
+  // Giới hạn số HTTP fetch AI mở song song từ trình duyệt (Local: tối đa 2, Gemini: tối đa 4)
+  // để KHÔNG BAO GIỜ chiếm hết 6 slot HTTP/1.1 của Chrome làm đứng tải segment HLS Slow-Mo ở lần chụp thứ 3!
+  const aiInFlightRef = useRef<number>(0);
+  const aiWaitersRef = useRef<Array<() => void>>([]);
+  const runWithAiFetchSlot = useCallback(async <T,>(maxParallel: number, fn: () => Promise<T>): Promise<T> => {
+    while (aiInFlightRef.current >= maxParallel) {
+      await new Promise<void>((resolve) => aiWaitersRef.current.push(resolve));
+    }
+    aiInFlightRef.current += 1;
+    try {
+      return await fn();
+    } finally {
+      aiInFlightRef.current = Math.max(0, aiInFlightRef.current - 1);
+      const next = aiWaitersRef.current.shift();
+      if (next) next();
+    }
+  }, []);
+
   const [aiQuality, setAiQuality] = useState<'ultra' | 'fast'>(() => {
     try {
       return localStorage.getItem('server1_ai_quality') === 'fast' ? 'fast' : 'ultra';
@@ -165,6 +196,38 @@ export const App: React.FC = () => {
       return { ok: false, error: 'Không thể kết nối tới Server để xác thực.' };
     }
   }, [token]);
+
+  const handleSaveGeminiKey = useCallback(async (apiKey: string): Promise<{ ok: boolean; error?: string }> => {
+    if (!token || !aiLabToken) return { ok: false, error: 'Chưa mở khóa Chế độ Thử nghiệm AI.' };
+    try {
+      const res = await fetch('/api/ai/gemini-key', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          'X-AI-Lab-Token': aiLabToken
+        },
+        body: JSON.stringify({ apiKey })
+      });
+      if (res.status === 403) {
+        handleLockAiLab();
+        return { ok: false, error: 'Phiên AI đã hết hạn.' };
+      }
+      const data = await res.json();
+      if (!res.ok || !data?.ok) {
+        return { ok: false, error: data?.error || 'Không thể lưu Gemini API Key.' };
+      }
+      setAiStatus((prev) => (prev ? { ...prev, gemini: data.gemini } : prev));
+      if (data.gemini?.configured && aiEngine === 'local') {
+        handleSetAiEngine('gemini-lite');
+      } else if (!data.gemini?.configured && aiEngine !== 'local') {
+        handleSetAiEngine('local');
+      }
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Lỗi kết nối Server khi lưu Gemini API Key.' };
+    }
+  }, [token, aiLabToken, aiEngine, handleSetAiEngine, handleLockAiLab]);
 
   const fetchAiStatus = useCallback(async (doWarmup = false) => {
     if (!token || !aiLabToken) return;
@@ -299,21 +362,34 @@ export const App: React.FC = () => {
     setAiError(null);
     setPendingAiCount((c) => c + 1);
 
+    const useEngine: AiEngineMode = aiEngine;
+    const maxParallelHttp = useEngine === 'local' ? 2 : 4;
+
     try {
-      const res = await fetch('/api/ai/detect-cards', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-          'X-AI-Lab-Token': aiLabToken
-        },
-        body: JSON.stringify({
-          frames: payload.frames,
-          timestamps: payload.timestamps,
-          mode: payload.mode,
-          quality: aiQuality,
-          autoRotate: payload.autoRotate
-        })
+      const res = await runWithAiFetchSlot(maxParallelHttp, async () => {
+        const controller = new AbortController();
+        const tid = window.setTimeout(() => controller.abort(), 14000);
+        try {
+          return await fetch('/api/ai/detect-cards', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+              'X-AI-Lab-Token': aiLabToken
+            },
+            signal: controller.signal,
+            body: JSON.stringify({
+              frames: payload.frames,
+              timestamps: payload.timestamps,
+              mode: payload.mode,
+              quality: aiQuality,
+              engine: useEngine,
+              autoRotate: payload.autoRotate
+            })
+          });
+        } finally {
+          window.clearTimeout(tid);
+        }
       });
 
       if (res.status === 403) {
@@ -403,8 +479,11 @@ export const App: React.FC = () => {
       fetchAiStatus(false);
     } catch (err: any) {
       if (aiRoundEpochRef.current !== captureEpoch) return;
+      const errMsg = err?.name === 'AbortError'
+        ? 'AI phản hồi quá lâu (>14s), đã tự hủy để không kẹt luồng video.'
+        : (err?.message || 'Lỗi kết nối AI tới Server.');
       if (selectedRoundItemIdRef.current === itemId) {
-        setAiError(err?.message || 'Lỗi kết nối AI tới Server.');
+        setAiError(errMsg);
       }
       setRoundItems((prev) =>
         prev.map((it) =>
@@ -413,7 +492,7 @@ export const App: React.FC = () => {
                 ...it,
                 status: 'unrecognized',
                 displayShort: '—',
-                vietnameseName: 'Trống (Lỗi mạng)',
+                vietnameseName: err?.name === 'AbortError' ? 'Trống (Quá giờ)' : 'Trống (Lỗi mạng)',
                 suitColor: 'empty'
               }
             : it
@@ -422,7 +501,7 @@ export const App: React.FC = () => {
     } finally {
       setPendingAiCount((c) => Math.max(0, c - 1));
     }
-  }, [token, aiLabToken, splitLayout, aiQuality, aiStatus?.loadedModels?.length, autoSendToApp, socket, emitSyncRoundToApp, fetchAiStatus, handleLockAiLab]);
+  }, [token, aiLabToken, splitLayout, aiQuality, aiEngine, aiStatus?.loadedModels?.length, autoSendToApp, socket, runWithAiFetchSlot, emitSyncRoundToApp, fetchAiStatus, handleLockAiLab]);
 
   // Gửi riêng 1 khung ảnh từ dải 6 khung thời gian cho AI đọc lại và cập nhật đúng vị trí #N hiện tại
   const handleRedetectFrame = useCallback(async (frameSrc: string, targetItemId?: string) => {
@@ -444,6 +523,8 @@ export const App: React.FC = () => {
     }
 
     try {
+      const controller = new AbortController();
+      const tid = window.setTimeout(() => controller.abort(), 14000);
       const res = await fetch('/api/ai/detect-cards', {
         method: 'POST',
         headers: {
@@ -451,14 +532,16 @@ export const App: React.FC = () => {
           Authorization: `Bearer ${token}`,
           'X-AI-Lab-Token': aiLabToken
         },
+        signal: controller.signal,
         body: JSON.stringify({
           frames: [frameSrc],
           timestamps: [0],
           mode: 'sniper',
           quality: aiQuality,
+          engine: aiEngine,
           autoRotate: true
         })
-      });
+      }).finally(() => window.clearTimeout(tid));
 
       if (res.status === 403) {
         handleLockAiLab();
@@ -551,7 +634,7 @@ export const App: React.FC = () => {
     } finally {
       setPendingAiCount((c) => Math.max(0, c - 1));
     }
-  }, [token, aiLabToken, aiQuality, autoSendToApp, emitSyncRoundToApp, handleLockAiLab]);
+  }, [token, aiLabToken, aiQuality, aiEngine, autoSendToApp, emitSyncRoundToApp, handleLockAiLab]);
 
   const handleSelectRoundItem = useCallback((item: AiRoundItem) => {
     setSelectedRoundItemId(item.id);
@@ -1181,6 +1264,9 @@ export const App: React.FC = () => {
                     aiError={aiError}
                     aiQuality={aiQuality}
                     setAiQuality={handleSetAiQuality}
+                    aiEngine={aiEngine}
+                    setAiEngine={handleSetAiEngine}
+                    onSaveGeminiKey={handleSaveGeminiKey}
                     autoSendToApp={autoSendToApp}
                     setAutoSendToApp={handleSetAutoSendToApp}
                     sniperEnabled={sniperEnabled}

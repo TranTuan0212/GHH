@@ -16,9 +16,12 @@ import {
   Check,
   RefreshCw,
   HelpCircle,
-  Layers
+  Layers,
+  KeyRound,
+  Cpu
 } from 'lucide-react';
 import {
+  AiEngineMode,
   AiStatusInfo,
   AiDetectResponse,
   AiDetectedCard,
@@ -35,6 +38,9 @@ interface CardVisionPanelProps {
   aiError: string | null;
   aiQuality: 'ultra' | 'fast';
   setAiQuality: (q: 'ultra' | 'fast') => void;
+  aiEngine?: AiEngineMode;
+  setAiEngine?: (e: AiEngineMode) => void;
+  onSaveGeminiKey?: (apiKey: string) => Promise<{ ok: boolean; error?: string }>;
   autoSendToApp: boolean;
   setAutoSendToApp: (v: boolean) => void;
   sniperEnabled: boolean;
@@ -90,6 +96,9 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
   aiError,
   aiQuality,
   setAiQuality,
+  aiEngine = 'local',
+  setAiEngine,
+  onSaveGeminiKey,
   autoSendToApp,
   setAutoSendToApp,
   sniperEnabled,
@@ -119,8 +128,44 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
   const [isEditingCard, setIsEditingCard] = useState<boolean>(false);
   const [editSuit, setEditSuit] = useState<'S' | 'C' | 'D' | 'H'>('H');
   const [copiedCmd, setCopiedCmd] = useState<boolean>(false);
+  const [showGeminiKeyBox, setShowGeminiKeyBox] = useState<boolean>(false);
+  const [geminiKeyInput, setGeminiKeyInput] = useState<string>('');
+  const [geminiKeySaving, setGeminiKeySaving] = useState<boolean>(false);
+  const [geminiKeyMsg, setGeminiKeyMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const galleryScrollRef = useRef<HTMLDivElement | null>(null);
+
+  const geminiConfigured = Boolean(aiStatus?.gemini?.configured);
+  const isGeminiMode = aiEngine === 'gemini-lite' || aiEngine === 'gemini-flash';
+
+  const handleSelectEngine = (next: AiEngineMode) => {
+    if (setAiEngine) setAiEngine(next);
+    if ((next === 'gemini-lite' || next === 'gemini-flash') && !geminiConfigured) {
+      setShowGeminiKeyBox(true);
+    }
+  };
+
+  const handleSaveKeySubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onSaveGeminiKey || geminiKeySaving) return;
+    setGeminiKeySaving(true);
+    setGeminiKeyMsg(null);
+    const res = await onSaveGeminiKey(geminiKeyInput);
+    setGeminiKeySaving(false);
+    if (res.ok) {
+      setGeminiKeyInput('');
+      setGeminiKeyMsg({
+        ok: true,
+        text: geminiKeyInput.trim() ? 'Đã lưu Gemini API Key an toàn trên Server!' : 'Đã xóa Gemini API Key.'
+      });
+      setTimeout(() => {
+        setShowGeminiKeyBox(false);
+        setGeminiKeyMsg(null);
+      }, 1200);
+    } else {
+      setGeminiKeyMsg({ ok: false, text: res.error || 'Lỗi lưu key.' });
+    }
+  };
 
   useEffect(() => {
     setSelectedFrameIdx(null);
@@ -206,7 +251,18 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
               <h2 className="text-xs sm:text-sm font-black text-white tracking-tight truncate">
                 AI Nhận Diện Đa Trọng Số
               </h2>
-              {aiStatus?.ready ? (
+              {isGeminiMode ? (
+                <span className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-mono font-bold border ${
+                  geminiConfigured
+                    ? 'bg-violet-500/20 border-violet-400/50 text-violet-200'
+                    : 'bg-amber-500/20 border-amber-400/50 text-amber-300'
+                }`}>
+                  <span className={`w-1.5 h-1.5 rounded-full ${geminiConfigured ? 'bg-violet-400 animate-pulse' : 'bg-amber-400'}`} />
+                  {geminiConfigured
+                    ? (aiEngine === 'gemini-lite' ? 'Gemini 2.5 Lite • 0-Think' : 'Gemini 2.5 Flash • 0-Think')
+                    : 'Chưa cài Key Gemini'}
+                </span>
+              ) : aiStatus?.ready ? (
                 <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 text-[10px] font-mono font-bold">
                   <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
                   {modelCount} AI • {aiStatus.totalParamsM.toFixed(1)}M
@@ -224,41 +280,88 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
               )}
             </div>
             <p className="text-[10px] text-slate-400 truncate">
-              YOLOv8l + LGD3 + LGD4 • VPS {aiStatus?.cpuCores || 8}C • Room {roomName || 'Live'}
+              {isGeminiMode
+                ? `Google Gemini API (tắt suy nghĩ = tức thì, 0% CPU VPS) • Room ${roomName || 'Live'}`
+                : `YOLOv8l + LGD3 + LGD4 • VPS ${aiStatus?.cpuCores || 8}C • Room ${roomName || 'Live'}`}
             </p>
           </div>
         </div>
 
-        {/* Quality Switcher + Upload Test */}
-        <div className="flex items-center gap-1.5">
-          <div className="inline-flex items-center bg-slate-950/80 border border-white/10 rounded-lg p-0.5 text-[10px] font-bold">
+        {/* Engine Switcher (Gemini Tức Thì / Gemini Chuẩn / Local YOLO) + Key + Upload */}
+        <div className="flex flex-wrap items-center gap-1.5">
+          {setAiEngine && (
+            <div className="inline-flex items-center bg-slate-950/85 border border-white/10 rounded-lg p-0.5 text-[10px] font-bold">
+              <button
+                type="button"
+                onClick={() => handleSelectEngine('gemini-lite')}
+                className={`px-2 py-1 rounded-md flex items-center gap-1 transition-all ${
+                  aiEngine === 'gemini-lite'
+                    ? 'bg-gradient-to-r from-violet-600 to-indigo-600 text-white shadow'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+                title="Gemini 2.5 Flash-Lite (thinkingBudget=0): Nhận ảnh ra lá bài ngay (~0.4-0.8s, 0% CPU VPS, đọc cả bài mờ/xoay 360°)"
+              >
+                <Zap className="w-3 h-3" />
+                <span>Gemini Nhanh</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSelectEngine('gemini-flash')}
+                className={`px-2 py-1 rounded-md flex items-center gap-1 transition-all ${
+                  aiEngine === 'gemini-flash'
+                    ? 'bg-gradient-to-r from-fuchsia-600 to-violet-600 text-white shadow'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+                title="Gemini 2.5 Flash (thinkingBudget=0): Chính xác tối đa cho bài mờ nặng / hở 1 góc (~0.6-1.2s)"
+              >
+                <Sparkles className="w-3 h-3" />
+                <span>Gemini Chuẩn</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSelectEngine('local')}
+                className={`px-2 py-1 rounded-md flex items-center gap-1 transition-all ${
+                  aiEngine === 'local'
+                    ? 'bg-emerald-600 text-white shadow'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+                title="Chạy bộ 3 AI YOLO trực tiếp trên CPU VPS (miễn phí, không cần API Key)"
+              >
+                <Cpu className="w-3 h-3" />
+                <span>Local</span>
+              </button>
+            </div>
+          )}
+
+          {aiEngine === 'local' && (
             <button
               type="button"
-              onClick={() => setAiQuality('ultra')}
-              className={`px-2 py-1 rounded-md flex items-center gap-1 transition-all ${
-                aiQuality === 'ultra'
-                  ? 'bg-emerald-600 text-white shadow'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-              title="Chạy đủ 3 AI đồng thuận (YOLOv8l 43.7M + LGD3 + LGD4) — Chuẩn xác tối đa"
+              onClick={() => setAiQuality(aiQuality === 'ultra' ? 'fast' : 'ultra')}
+              className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-emerald-300 border border-emerald-500/35 text-[10px] font-bold transition-all"
+              title="Đổi chế độ Local YOLO: 3 AI Chuẩn / 2 AI Nhanh"
             >
-              <Sparkles className="w-3 h-3" />
-              <span>3 AI Chuẩn</span>
+              {aiQuality === 'ultra' ? '3 AI' : '2 AI'}
             </button>
+          )}
+
+          {onSaveGeminiKey && (
             <button
               type="button"
-              onClick={() => setAiQuality('fast')}
-              className={`px-2 py-1 rounded-md flex items-center gap-1 transition-all ${
-                aiQuality === 'fast'
-                  ? 'bg-cyan-600 text-white shadow'
-                  : 'text-slate-400 hover:text-white'
+              onClick={() => {
+                setShowGeminiKeyBox((v) => !v);
+                setGeminiKeyMsg(null);
+              }}
+              className={`px-2 py-1 rounded-lg border text-[10px] font-bold flex items-center gap-1 transition-all active:scale-95 ${
+                geminiConfigured
+                  ? 'bg-violet-500/20 hover:bg-violet-500/30 text-violet-200 border-violet-400/40'
+                  : 'bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border-amber-400/50 animate-pulse'
               }`}
-              title="Chạy 2 AI tốc độ cao (LGD3 + LGD4) ~180ms"
+              title={geminiConfigured ? `Gemini Key đã cài (${aiStatus?.gemini?.maskedKey}) — Bấm để đổi/xóa` : 'Nhập Gemini API Key từ Google AI Studio'}
             >
-              <Zap className="w-3 h-3" />
-              <span>2 AI Nhanh</span>
+              <KeyRound className="w-3 h-3" />
+              <span>{geminiConfigured ? 'Key OK' : 'Cài Key'}</span>
             </button>
-          </div>
+          )}
 
           <input
             ref={fileInputRef}
@@ -279,8 +382,70 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
         </div>
       </div>
 
-      {/* Setup Warning Banner if VPS hasn't run 1-time npm install / model setup */}
-      {aiStatus && (!aiStatus.ready || aiStatus.missingModels.length > 0) && (
+      {/* Inline Gemini API Key Configuration Bar (stored safely in server/data/ai_config.json) */}
+      {showGeminiKeyBox && onSaveGeminiKey && (
+        <form
+          onSubmit={handleSaveKeySubmit}
+          className="mx-2.5 mt-2 p-2.5 rounded-xl bg-violet-950/50 border border-violet-400/40 text-[11px] space-y-1.5"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 font-bold text-violet-200">
+              <KeyRound className="w-3.5 h-3.5 text-violet-300" />
+              <span>Cài đặt Gemini API Key (tắt suy nghĩ = ra bài ngay)</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowGeminiKeyBox(false)}
+              className="text-slate-400 hover:text-white"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          {geminiConfigured && (
+            <div className="text-[10px] text-emerald-300 font-mono flex items-center justify-between gap-2">
+              <span>Đang dùng: <strong>{aiStatus?.gemini?.maskedKey}</strong> ({aiStatus?.gemini?.source === 'env' ? 'ENV' : 'Server Data'})</span>
+              <button
+                type="button"
+                disabled={geminiKeySaving}
+                onClick={async () => {
+                  setGeminiKeySaving(true);
+                  await onSaveGeminiKey('');
+                  setGeminiKeySaving(false);
+                  setGeminiKeyMsg({ ok: true, text: 'Đã xóa key.' });
+                }}
+                className="px-1.5 py-0.5 rounded bg-red-600/30 hover:bg-red-600/50 text-red-200 text-[9px] font-bold"
+              >
+                Xóa key
+              </button>
+            </div>
+          )}
+          <div className="flex items-center gap-1.5">
+            <input
+              type="password"
+              value={geminiKeyInput}
+              onChange={(e) => setGeminiKeyInput(e.target.value)}
+              placeholder="Dán AIzaSy... từ aistudio.google.com/apikey"
+              className="flex-1 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-white/15 text-white font-mono text-[11px] focus:outline-none focus:border-violet-400"
+              autoComplete="off"
+            />
+            <button
+              type="submit"
+              disabled={geminiKeySaving || geminiKeyInput.trim().length < 20}
+              className="px-3 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 disabled:opacity-45 text-white font-black text-[11px] transition-all"
+            >
+              {geminiKeySaving ? 'Đang lưu...' : 'Lưu Key'}
+            </button>
+          </div>
+          {geminiKeyMsg && (
+            <div className={`text-[10px] font-bold ${geminiKeyMsg.ok ? 'text-emerald-300' : 'text-red-300'}`}>
+              {geminiKeyMsg.text}
+            </div>
+          )}
+        </form>
+      )}
+
+      {/* Setup Warning Banner if VPS hasn't run 1-time npm install / model setup (only when Local YOLO is active) */}
+      {!isGeminiMode && aiStatus && (!aiStatus.ready || aiStatus.missingModels.length > 0) && (
         <div className="mx-3 mt-2.5 p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/35 text-[11px] space-y-1.5">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 font-bold text-amber-300">
@@ -637,7 +802,9 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
             <div className="absolute inset-0 bg-slate-950/60 backdrop-blur-[2px] flex flex-col items-center justify-center gap-2 z-20">
               <div className="w-8 h-8 rounded-full border-2 border-emerald-400/30 border-t-emerald-400 animate-spin" />
               <div className="px-3 py-1 rounded-full bg-slate-900/95 border border-emerald-500/40 text-emerald-300 text-xs font-bold font-mono">
-                Đang quét 360° ({aiQuality === 'ultra' ? 'AI Thông minh' : '2 AI Siêu tốc'})...
+                {isGeminiMode
+                  ? (aiEngine === 'gemini-lite' ? '⚡ Gemini Nhanh (tắt suy nghĩ)...' : '🧠 Gemini Chuẩn (tắt suy nghĩ)...')
+                  : `Đang quét 360° (${aiQuality === 'ultra' ? 'AI Thông minh' : '2 AI Siêu tốc'})...`}
               </div>
             </div>
           )}

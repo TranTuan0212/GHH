@@ -130,6 +130,8 @@ export interface AiDetectResponse {
   error?: string;
 }
 
+export type AiEngineMode = 'gemini-lite' | 'gemini-flash' | 'local';
+
 export interface AiStatusInfo {
   ready: boolean;
   loading: boolean;
@@ -141,6 +143,12 @@ export interface AiStatusInfo {
   missingDependencies: string[];
   setupCommand: string;
   error?: string;
+  gemini?: {
+    configured: boolean;
+    maskedKey: string;
+    source: 'env' | 'file' | 'none';
+    models: { lite: string; flash: string };
+  };
 }
 
 export interface AiFilmstripFrame {

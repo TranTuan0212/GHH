@@ -3,6 +3,7 @@ import jwt from 'jsonwebtoken';
 import { Router, Response } from 'express';
 import { authMiddleware, AuthRequest, JWT_SECRET } from './auth';
 import { cardVisionAI } from '../services/cardVisionAI';
+import { geminiCardVision } from '../services/geminiCardVision';
 
 export const aiRouter = Router();
 
@@ -89,9 +90,26 @@ aiRouter.post('/unlock', authMiddleware, (req: AuthRequest, res: Response) => {
   });
 });
 
-// GET /api/ai/status — Reports loaded AI ensemble models, total params, and VPS setup status
+// GET /api/ai/status — Reports loaded AI ensemble models, total params, VPS setup status & Gemini status
 aiRouter.get('/status', authMiddleware, aiLabMiddleware, (_req: AuthRequest, res: Response) => {
-  res.json(cardVisionAI.getStatus());
+  res.json({
+    ...cardVisionAI.getStatus(),
+    gemini: geminiCardVision.getStatus()
+  });
+});
+
+// POST /api/ai/gemini-key — Saves (or clears) Gemini API Key safely inside server/data/ai_config.json (never leaked to frontend!)
+aiRouter.post('/gemini-key', authMiddleware, aiLabMiddleware, (req: AuthRequest, res: Response) => {
+  try {
+    const apiKey = typeof req.body?.apiKey === 'string' ? req.body.apiKey.trim() : '';
+    if (apiKey.length > 0 && apiKey.length < 20) {
+      return res.status(400).json({ ok: false, error: 'Gemini API Key quá ngắn hoặc không đúng định dạng.' });
+    }
+    const gemini = geminiCardVision.saveApiKey(apiKey);
+    res.json({ ok: true, gemini });
+  } catch (err: any) {
+    res.status(500).json({ ok: false, error: err?.message || 'Không thể lưu Gemini API Key.' });
+  }
 });
 
 // POST /api/ai/warmup — Pre-loads ONNX sessions into RAM so first Sniper click is instant
@@ -102,21 +120,27 @@ aiRouter.post('/warmup', authMiddleware, aiLabMiddleware, async (_req: AuthReque
     res.json({
       ok: true,
       warmupMs: Date.now() - t0,
-      status: cardVisionAI.getStatus()
+      status: {
+        ...cardVisionAI.getStatus(),
+        gemini: geminiCardVision.getStatus()
+      }
     });
   } catch (err: any) {
     res.status(503).json({
       ok: false,
       error: err?.message || 'AI chua san sang.',
-      status: cardVisionAI.getStatus()
+      status: {
+        ...cardVisionAI.getStatus(),
+        gemini: geminiCardVision.getStatus()
+      }
     });
   }
 });
 
-// POST /api/ai/detect-cards — Runs Multi-Weight 3-Model Ensemble + Rotation TTA + 120fps Burst Voting
+// POST /api/ai/detect-cards — Supports external Gemini (zero-thinking instant!) OR local 3-Model ONNX Ensemble
 aiRouter.post('/detect-cards', authMiddleware, aiLabMiddleware, async (req: AuthRequest, res: Response) => {
   try {
-    const { frames, image, timestamps, mode, quality, autoRotate, confThreshold } = req.body || {};
+    const { frames, image, timestamps, mode, quality, autoRotate, confThreshold, engine } = req.body || {};
     const frameList: string[] = Array.isArray(frames)
       ? frames.filter((f): f is string => typeof f === 'string' && f.length > 32)
       : (typeof image === 'string' && image.length > 32 ? [image] : []);
@@ -125,24 +149,40 @@ aiRouter.post('/detect-cards', authMiddleware, aiLabMiddleware, async (req: Auth
       return res.status(400).json({ ok: false, error: 'Thieu du lieu hinh anh (frames/image).' });
     }
 
-    const result = await cardVisionAI.detectCards({
+    const reqOpts = {
       frames: frameList.slice(0, 3),
       timestamps: Array.isArray(timestamps) ? timestamps : undefined,
-      mode: mode === 'full' ? 'full' : 'sniper',
-      quality: quality === 'fast' ? 'fast' : 'ultra',
+      mode: (mode === 'full' ? 'full' : 'sniper') as 'sniper' | 'full',
+      quality: (quality === 'fast' ? 'fast' : 'ultra') as 'ultra' | 'fast',
       autoRotate: autoRotate !== false,
       confThreshold: typeof confThreshold === 'number' ? confThreshold : undefined
-    });
+    };
 
+    if (engine === 'gemini-lite' || engine === 'gemini-flash') {
+      const result = await geminiCardVision.detectCards(reqOpts, engine);
+      return res.json(result);
+    }
+
+    const result = await cardVisionAI.detectCards(reqOpts);
     res.json(result);
   } catch (err: any) {
     const msg = err?.message || 'Loi nhan dien la bai AI.';
-    const statusCode = msg.includes('Thieu thu vien') || msg.includes('Khong tim thay model') ? 503 : 500;
+    const statusCode =
+      msg.includes('Thieu thu vien') || msg.includes('Khong tim thay model')
+        ? 503
+        : msg.includes('Chưa nhập Gemini') || msg.includes('không hợp lệ')
+          ? 400
+          : msg.includes('429')
+            ? 429
+            : 500;
     console.error('[AI Route Error]', msg);
     res.status(statusCode).json({
       ok: false,
       error: msg,
-      status: cardVisionAI.getStatus()
+      status: {
+        ...cardVisionAI.getStatus(),
+        gemini: geminiCardVision.getStatus()
+      }
     });
   }
 });

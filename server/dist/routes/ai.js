@@ -10,6 +10,7 @@ const jsonwebtoken_1 = __importDefault(require("jsonwebtoken"));
 const express_1 = require("express");
 const auth_1 = require("./auth");
 const cardVisionAI_1 = require("../services/cardVisionAI");
+const geminiCardVision_1 = require("../services/geminiCardVision");
 exports.aiRouter = (0, express_1.Router)();
 // SHA-256 hash of default AI Lab test mode password (can be overridden via env AI_LAB_PASSWORD)
 const DEFAULT_AI_LAB_HASH_HEX = '4732b8b2d3f47e83cc22d852bf70830bb53b6fea4fa6eda42351c06bd9b781b3';
@@ -84,9 +85,26 @@ exports.aiRouter.post('/unlock', auth_1.authMiddleware, (req, res) => {
         expiresInSec: 43200
     });
 });
-// GET /api/ai/status — Reports loaded AI ensemble models, total params, and VPS setup status
+// GET /api/ai/status — Reports loaded AI ensemble models, total params, VPS setup status & Gemini status
 exports.aiRouter.get('/status', auth_1.authMiddleware, aiLabMiddleware, (_req, res) => {
-    res.json(cardVisionAI_1.cardVisionAI.getStatus());
+    res.json({
+        ...cardVisionAI_1.cardVisionAI.getStatus(),
+        gemini: geminiCardVision_1.geminiCardVision.getStatus()
+    });
+});
+// POST /api/ai/gemini-key — Saves (or clears) Gemini API Key safely inside server/data/ai_config.json (never leaked to frontend!)
+exports.aiRouter.post('/gemini-key', auth_1.authMiddleware, aiLabMiddleware, (req, res) => {
+    try {
+        const apiKey = typeof req.body?.apiKey === 'string' ? req.body.apiKey.trim() : '';
+        if (apiKey.length > 0 && apiKey.length < 20) {
+            return res.status(400).json({ ok: false, error: 'Gemini API Key quá ngắn hoặc không đúng định dạng.' });
+        }
+        const gemini = geminiCardVision_1.geminiCardVision.saveApiKey(apiKey);
+        res.json({ ok: true, gemini });
+    }
+    catch (err) {
+        res.status(500).json({ ok: false, error: err?.message || 'Không thể lưu Gemini API Key.' });
+    }
 });
 // POST /api/ai/warmup — Pre-loads ONNX sessions into RAM so first Sniper click is instant
 exports.aiRouter.post('/warmup', auth_1.authMiddleware, aiLabMiddleware, async (_req, res) => {
@@ -96,45 +114,65 @@ exports.aiRouter.post('/warmup', auth_1.authMiddleware, aiLabMiddleware, async (
         res.json({
             ok: true,
             warmupMs: Date.now() - t0,
-            status: cardVisionAI_1.cardVisionAI.getStatus()
+            status: {
+                ...cardVisionAI_1.cardVisionAI.getStatus(),
+                gemini: geminiCardVision_1.geminiCardVision.getStatus()
+            }
         });
     }
     catch (err) {
         res.status(503).json({
             ok: false,
             error: err?.message || 'AI chua san sang.',
-            status: cardVisionAI_1.cardVisionAI.getStatus()
+            status: {
+                ...cardVisionAI_1.cardVisionAI.getStatus(),
+                gemini: geminiCardVision_1.geminiCardVision.getStatus()
+            }
         });
     }
 });
-// POST /api/ai/detect-cards — Runs Multi-Weight 3-Model Ensemble + Rotation TTA + 120fps Burst Voting
+// POST /api/ai/detect-cards — Supports external Gemini (zero-thinking instant!) OR local 3-Model ONNX Ensemble
 exports.aiRouter.post('/detect-cards', auth_1.authMiddleware, aiLabMiddleware, async (req, res) => {
     try {
-        const { frames, image, timestamps, mode, quality, autoRotate, confThreshold } = req.body || {};
+        const { frames, image, timestamps, mode, quality, autoRotate, confThreshold, engine } = req.body || {};
         const frameList = Array.isArray(frames)
             ? frames.filter((f) => typeof f === 'string' && f.length > 32)
             : (typeof image === 'string' && image.length > 32 ? [image] : []);
         if (frameList.length === 0) {
             return res.status(400).json({ ok: false, error: 'Thieu du lieu hinh anh (frames/image).' });
         }
-        const result = await cardVisionAI_1.cardVisionAI.detectCards({
+        const reqOpts = {
             frames: frameList.slice(0, 3),
             timestamps: Array.isArray(timestamps) ? timestamps : undefined,
-            mode: mode === 'full' ? 'full' : 'sniper',
-            quality: quality === 'fast' ? 'fast' : 'ultra',
+            mode: (mode === 'full' ? 'full' : 'sniper'),
+            quality: (quality === 'fast' ? 'fast' : 'ultra'),
             autoRotate: autoRotate !== false,
             confThreshold: typeof confThreshold === 'number' ? confThreshold : undefined
-        });
+        };
+        if (engine === 'gemini-lite' || engine === 'gemini-flash') {
+            const result = await geminiCardVision_1.geminiCardVision.detectCards(reqOpts, engine);
+            return res.json(result);
+        }
+        const result = await cardVisionAI_1.cardVisionAI.detectCards(reqOpts);
         res.json(result);
     }
     catch (err) {
         const msg = err?.message || 'Loi nhan dien la bai AI.';
-        const statusCode = msg.includes('Thieu thu vien') || msg.includes('Khong tim thay model') ? 503 : 500;
+        const statusCode = msg.includes('Thieu thu vien') || msg.includes('Khong tim thay model')
+            ? 503
+            : msg.includes('Chưa nhập Gemini') || msg.includes('không hợp lệ')
+                ? 400
+                : msg.includes('429')
+                    ? 429
+                    : 500;
         console.error('[AI Route Error]', msg);
         res.status(statusCode).json({
             ok: false,
             error: msg,
-            status: cardVisionAI_1.cardVisionAI.getStatus()
+            status: {
+                ...cardVisionAI_1.cardVisionAI.getStatus(),
+                gemini: geminiCardVision_1.geminiCardVision.getStatus()
+            }
         });
     }
 });
