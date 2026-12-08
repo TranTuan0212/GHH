@@ -137,10 +137,11 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
 
   const geminiConfigured = Boolean(aiStatus?.gemini?.configured);
   const isGeminiMode = aiEngine === 'gemini-lite' || aiEngine === 'gemini-flash';
+  const isHybridMode = aiEngine === 'hybrid';
 
   const handleSelectEngine = (next: AiEngineMode) => {
     if (setAiEngine) setAiEngine(next);
-    if ((next === 'gemini-lite' || next === 'gemini-flash') && !geminiConfigured) {
+    if ((next === 'gemini-lite' || next === 'gemini-flash' || next === 'hybrid') && !geminiConfigured) {
       setShowGeminiKeyBox(true);
     }
   };
@@ -251,7 +252,16 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
               <h2 className="text-xs sm:text-sm font-black text-white tracking-tight truncate">
                 AI Nhận Diện Đa Trọng Số
               </h2>
-              {isGeminiMode ? (
+              {isHybridMode ? (
+                <span className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-mono font-bold border ${
+                  geminiConfigured
+                    ? 'bg-cyan-500/20 border-cyan-400/50 text-cyan-200'
+                    : 'bg-amber-500/20 border-amber-400/50 text-amber-300'
+                }`}>
+                  <span className={`w-1.5 h-1.5 rounded-full ${geminiConfigured ? 'bg-cyan-400 animate-pulse' : 'bg-amber-400'}`} />
+                  {geminiConfigured ? 'Lai: Local + Gemini Chuẩn' : 'Lai (thiếu Key Gemini)'}
+                </span>
+              ) : isGeminiMode ? (
                 <span className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-mono font-bold border ${
                   geminiConfigured
                     ? 'bg-violet-500/20 border-violet-400/50 text-violet-200'
@@ -259,7 +269,7 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
                 }`}>
                   <span className={`w-1.5 h-1.5 rounded-full ${geminiConfigured ? 'bg-violet-400 animate-pulse' : 'bg-amber-400'}`} />
                   {geminiConfigured
-                    ? (aiEngine === 'gemini-lite' ? 'Gemini 2.5 Flash • 0-Think' : 'Gemini 3.5 Lite • 0-Think')
+                    ? (aiEngine === 'gemini-lite' ? 'Gemini 2.5 • Nhanh' : 'Gemini 2.5 • Chuẩn')
                     : 'Chưa cài Key Gemini'}
                 </span>
               ) : aiStatus?.ready ? (
@@ -280,17 +290,34 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
               )}
             </div>
             <p className="text-[10px] text-slate-400 truncate">
-              {isGeminiMode
-                ? `Google Gemini API (tắt suy nghĩ = tức thì, 0% CPU VPS) • Room ${roomName || 'Live'}`
-                : `YOLOv8l + LGD3 + LGD4 • VPS ${aiStatus?.cpuCores || 8}C • Room ${roomName || 'Live'}`}
+              {isHybridMode
+                ? `Local YOLO đọc tức thì + tự cứu bài mờ bằng Gemini 2.5 Chuẩn (tiết kiệm quota 429) • Room ${roomName || 'Live'}`
+                : isGeminiMode
+                  ? (aiEngine === 'gemini-lite'
+                      ? `Gemini 2.5 Nhanh (0-Think + kiểm tra chất/số, ảnh gốc 720px) • Room ${roomName || 'Live'}`
+                      : `Gemini 2.5 Chuẩn (Think-128 đếm chấm 6-10 & phân biệt ♣/♠, ♦/♥) • Room ${roomName || 'Live'}`)
+                  : `YOLOv8l + LGD3 + LGD4 • VPS ${aiStatus?.cpuCores || 8}C • Room ${roomName || 'Live'}`}
             </p>
           </div>
         </div>
 
-        {/* Engine Switcher (Gemini Tức Thì / Gemini Chuẩn / Local YOLO) + Key + Upload */}
+        {/* Engine Switcher (Lai / G-Nhanh / G-Chuẩn / Local) + Key + Upload */}
         <div className="flex flex-wrap items-center gap-1.5">
           {setAiEngine && (
             <div className="inline-flex items-center bg-slate-950/85 border border-white/10 rounded-lg p-0.5 text-[10px] font-bold">
+              <button
+                type="button"
+                onClick={() => handleSelectEngine('hybrid')}
+                className={`px-2 py-1 rounded-md flex items-center gap-1 transition-all ${
+                  aiEngine === 'hybrid'
+                    ? 'bg-gradient-to-r from-cyan-600 to-emerald-600 text-white shadow'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+                title="Chế độ Lai (Khuyên dùng): Chạy Local 3-AI YOLO trước (~0.5s, miễn phí), chỉ gọi Gemini 2.5 Chuẩn cứu khi ảnh mờ hoặc chưa chắc — chính xác cao nhất và tránh giới hạn 429!"
+              >
+                <Layers className="w-3 h-3" />
+                <span>Lai</span>
+              </button>
               <button
                 type="button"
                 onClick={() => handleSelectEngine('gemini-lite')}
@@ -299,10 +326,10 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
                     ? 'bg-gradient-to-r from-violet-600 to-indigo-600 text-white shadow'
                     : 'text-slate-400 hover:text-white'
                 }`}
-                title="Gemini 2.5 Flash (thinkingBudget=0): Nhanh & ổn định nhất (~0.9-1.2s, 0% CPU VPS, đọc cả bài mờ 10♦ & xoay 360°)"
+                title="Gemini 2.5 Nhanh (0-Think + kiểm tra trực quan): Tức thì ~1.0-1.4s, giữ nguyên ảnh gốc 720px, không bịa bài khi trống"
               >
                 <Zap className="w-3 h-3" />
-                <span>Gemini 2.5</span>
+                <span>G-Nhanh</span>
               </button>
               <button
                 type="button"
@@ -312,10 +339,10 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
                     ? 'bg-gradient-to-r from-fuchsia-600 to-violet-600 text-white shadow'
                     : 'text-slate-400 hover:text-white'
                 }`}
-                title="Gemini 3.5 Flash-Lite (thinkingLevel=minimal, tự dự phòng 2.5 Flash khi 503)"
+                title="Gemini 2.5 Chuẩn (Think-128): Suy nghĩ siêu ngắn (~1.5-2.2s) để đếm chấm 6/7/8/9/10 và phân biệt ♣/♠, ♦/♥ cực chuẩn"
               >
                 <Sparkles className="w-3 h-3" />
-                <span>Gemini 3.5</span>
+                <span>G-Chuẩn</span>
               </button>
               <button
                 type="button"
@@ -333,7 +360,7 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
             </div>
           )}
 
-          {aiEngine === 'local' && (
+          {(aiEngine === 'local' || aiEngine === 'hybrid') && (
             <button
               type="button"
               onClick={() => setAiQuality(aiQuality === 'ultra' ? 'fast' : 'ultra')}
@@ -391,7 +418,7 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 font-bold text-violet-200">
               <KeyRound className="w-3.5 h-3.5 text-violet-300" />
-              <span>Cài đặt Gemini API Key (tắt suy nghĩ = ra bài ngay)</span>
+              <span>Cài đặt Gemini API Key (dùng cho Lai / G-Nhanh / G-Chuẩn)</span>
             </div>
             <button
               type="button"
@@ -737,8 +764,15 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
                           {Math.round(primaryCard.confidence * 100)}%
                         </span>
                         <span className="text-[10px] px-1.5 py-0.2 rounded bg-emerald-500/20 text-emerald-200 font-mono">
-                          {primaryCard.votes}/{primaryCard.totalModels} AI
+                          {primaryCard.modelNames?.[0]?.startsWith('Gemini')
+                            ? primaryCard.modelNames[0]
+                            : `${primaryCard.votes}/${primaryCard.totalModels} AI`}
                         </span>
+                        {activeResult?.passesRun?.some((p) => p.includes('FALLBACK:')) && (
+                          <span className="text-[9px] px-1.5 py-0.2 rounded bg-amber-500/25 text-amber-200 border border-amber-400/40 font-mono">
+                            Dự phòng Lite
+                          </span>
+                        )}
                       </div>
                     )}
                     {viewingFilmstripFrame && (

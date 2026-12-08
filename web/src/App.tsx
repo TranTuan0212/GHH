@@ -88,7 +88,7 @@ export const App: React.FC = () => {
   const [aiEngine, setAiEngineState] = useState<AiEngineMode>(() => {
     try {
       const saved = localStorage.getItem('server1_ai_engine') as AiEngineMode | null;
-      if (saved === 'gemini-lite' || saved === 'gemini-flash' || saved === 'local') return saved;
+      if (saved === 'hybrid' || saved === 'gemini-lite' || saved === 'gemini-flash' || saved === 'local') return saved;
     } catch {}
     return 'local';
   });
@@ -363,7 +363,7 @@ export const App: React.FC = () => {
     setPendingAiCount((c) => c + 1);
 
     const useEngine: AiEngineMode = aiEngine;
-    const maxParallelHttp = useEngine === 'local' ? 2 : 4;
+    const maxParallelHttp = useEngine === 'local' || useEngine === 'hybrid' ? 2 : 3;
 
     try {
       const res = await runWithAiFetchSlot(maxParallelHttp, async () => {

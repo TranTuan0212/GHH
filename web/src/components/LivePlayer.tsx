@@ -582,8 +582,8 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
       stretched[i + 3] = 255;
     }
 
-    // 2. 3x3 Unsharp Mask (amount = 0.65) tăng sắc nét cạnh số & chất bài
-    const amount = 0.65;
+    // 2. 3x3 Unsharp Mask dịu (amount = 0.40) giúp rõ viền chữ mà không tạo viền nhiễu halo quanh chấm chất nhỏ ♣/♠/♦/♥
+    const amount = 0.40;
     const stride = w * 4;
     for (let y = 1; y < h - 1; y++) {
       const row = y * stride;
@@ -1111,7 +1111,7 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
           if (doEnhance) {
             enhanceCanvasForDisplayAndAi(outCanvas);
           }
-          frames.push(outCanvas.toDataURL('image/jpeg', 0.90));
+          frames.push(outCanvas.toDataURL('image/jpeg', 0.92));
           timestamps.push(item.tsMs);
           sharpnessScores.push(item.sharpness);
         }

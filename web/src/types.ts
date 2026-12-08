@@ -130,7 +130,7 @@ export interface AiDetectResponse {
   error?: string;
 }
 
-export type AiEngineMode = 'gemini-lite' | 'gemini-flash' | 'local';
+export type AiEngineMode = 'hybrid' | 'gemini-lite' | 'gemini-flash' | 'local';
 
 export interface AiStatusInfo {
   ready: boolean;

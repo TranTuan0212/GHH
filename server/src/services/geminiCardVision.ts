@@ -8,26 +8,57 @@ interface GeminiModelSpec {
   id: string;
   label: string;
   thinkingConfig: Record<string, any>;
+  maxOutputTokens: number;
+  isFallback?: boolean;
 }
 
-const GEMINI_MODELS: Record<GeminiModelPreset, GeminiModelSpec> = {
-  // Đã đo thực tế: gemini-2.5-flash (thinkingBudget: 0) nhanh nhất (890ms-1.18s), ổn định nhất (0 lỗi 503), trúng 2♣ 99% & 10♦ mờ 88%!
-  'gemini-lite': {
-    id: 'gemini-2.5-flash',
-    label: 'Gemini 2.5 Flash',
-    thinkingConfig: { thinkingBudget: 0 }
-  },
-  'gemini-flash': {
-    id: 'gemini-3.5-flash-lite',
-    label: 'Gemini 3.5 Flash-Lite',
-    thinkingConfig: { thinkingLevel: 'minimal' }
-  }
-};
-
-const GEMINI_LAST_RESORT: GeminiModelSpec = {
-  id: 'gemini-flash-lite-latest',
-  label: 'Gemini Flash-Lite Latest',
-  thinkingConfig: { thinkingLevel: 'minimal' }
+const GEMINI_CHAINS: Record<GeminiModelPreset, GeminiModelSpec[]> = {
+  // G-Nhanh: Gemini 2.5 Flash (0-Think) + kiểm tra trực quan theo cấu trúc (~1.0-1.4s)
+  'gemini-lite': [
+    {
+      id: 'gemini-2.5-flash',
+      label: 'Gemini 2.5 Nhanh',
+      thinkingConfig: { thinkingBudget: 0 },
+      maxOutputTokens: 120
+    },
+    {
+      id: 'gemini-3.5-flash-lite',
+      label: 'Gemini 3.5 Lite (Dự phòng)',
+      thinkingConfig: { thinkingLevel: 'minimal' },
+      maxOutputTokens: 120,
+      isFallback: true
+    },
+    {
+      id: 'gemini-flash-lite-latest',
+      label: 'Gemini Lite (Dự phòng)',
+      thinkingConfig: { thinkingLevel: 'minimal' },
+      maxOutputTokens: 120,
+      isFallback: true
+    }
+  ],
+  // G-Chuẩn: Gemini 2.5 Flash (Think-128) — suy nghĩ siêu ngắn ~0.5s để đếm chấm 6/7/8/9/10 & phân biệt ♣/♠, ♦/♥ cực chuẩn (~1.5-2.2s)
+  'gemini-flash': [
+    {
+      id: 'gemini-2.5-flash',
+      label: 'Gemini 2.5 Chuẩn',
+      thinkingConfig: { thinkingBudget: 128 },
+      maxOutputTokens: 320
+    },
+    {
+      id: 'gemini-3.5-flash-lite',
+      label: 'Gemini 3.5 Lite (Dự phòng)',
+      thinkingConfig: { thinkingLevel: 'low' },
+      maxOutputTokens: 320,
+      isFallback: true
+    },
+    {
+      id: 'gemini-flash-lite-latest',
+      label: 'Gemini Lite (Dự phòng)',
+      thinkingConfig: { thinkingLevel: 'low' },
+      maxOutputTokens: 320,
+      isFallback: true
+    }
+  ]
 };
 
 const VALID_52_CARDS = new Set<string>([
@@ -45,6 +76,30 @@ const VALID_52_CARDS = new Set<string>([
   'QC', 'QD', 'QH', 'QS',
   'KC', 'KD', 'KH', 'KS'
 ]);
+
+const SUIT_SHAPE_MAP: Record<string, 'S' | 'C' | 'D' | 'H'> = {
+  spades: 'S',
+  spade: 'S',
+  s: 'S',
+  '♠': 'S',
+  clubs: 'C',
+  club: 'C',
+  c: 'C',
+  '♣': 'C',
+  diamonds: 'D',
+  diamond: 'D',
+  d: 'D',
+  '♦': 'D',
+  hearts: 'H',
+  heart: 'H',
+  h: 'H',
+  '♥': 'H'
+};
+
+const VALID_RANKS = new Set<string>(['A', '2', '3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K']);
+
+// Ngưỡng tin cậy tối thiểu để lọc các lượt đoán bừa khi ảnh quá mờ/không rõ lá bài
+const MIN_GEMINI_CONFIDENCE = 0.72;
 
 interface StoredAiConfig {
   geminiApiKey?: string;
@@ -76,6 +131,7 @@ function maskApiKey(key: string): string {
 function normalizeCardCode(raw: string): string | null {
   if (!raw || typeof raw !== 'string') return null;
   let s = raw.trim().toUpperCase().replace(/\s+/g, '');
+  if (!s || s === 'NONE' || s === 'NULL' || s === 'EMPTY' || s === 'UNREADABLE') return null;
   // Support unicode suit symbols if model outputs e.g. "10♦", "2♣", "K♥", "A♠"
   s = s
     .replace(/♠/g, 'S')
@@ -87,10 +143,22 @@ function normalizeCardCode(raw: string): string | null {
   return VALID_52_CARDS.has(s) ? s : null;
 }
 
-function decodeBase64(raw: string): Buffer {
+function normalizeRank(raw: string): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const s = raw.trim().toUpperCase().replace(/[^0-9AJQKT]/g, '');
+  if (s === '1') return 'A';
+  if (s === 'T') return '10';
+  return VALID_RANKS.has(s) ? s : null;
+}
+
+function stripDataUrlPrefix(raw: string): { b64: string; mime: string } {
   const comma = raw.indexOf(',');
-  const b64 = comma >= 0 ? raw.slice(comma + 1) : raw;
-  return Buffer.from(b64, 'base64');
+  if (comma >= 0) {
+    const header = raw.slice(0, comma).toLowerCase();
+    const mime = header.includes('image/png') ? 'image/png' : 'image/jpeg';
+    return { b64: raw.slice(comma + 1), mime };
+  }
+  return { b64: raw, mime: 'image/jpeg' };
 }
 
 class GeminiCardVisionService {
@@ -167,29 +235,37 @@ class GeminiCardVisionService {
       maskedKey: maskApiKey(key),
       source,
       models: {
-        lite: GEMINI_MODELS['gemini-lite'].id,
-        flash: GEMINI_MODELS['gemini-flash'].id
+        lite: `${GEMINI_CHAINS['gemini-lite'][0].id} (0-Think)`,
+        flash: `${GEMINI_CHAINS['gemini-flash'][0].id} (Think-128)`
       }
     };
   }
 
-  private async compressFrameForGemini(rawBase64: string, maxSide: number): Promise<string> {
+  /**
+   * Giữ nguyên JPEG sắc nét <=768px từ trình duyệt (0% nén lại lần 2 -> không làm bết chất ♣/♠, ♦/♥!).
+   * Chỉ resize/chuyển JPEG 4:4:4 Q92 khi ảnh vượt quá maxSide hoặc là PNG/WebP tải lên.
+   */
+  private async prepareFrameForGemini(rawBase64: string, maxSide: number): Promise<string> {
+    const { b64 } = stripDataUrlPrefix(rawBase64);
     const sharpLib = this.getSharp();
-    if (!sharpLib) {
-      const comma = rawBase64.indexOf(',');
-      return comma >= 0 ? rawBase64.slice(comma + 1) : rawBase64;
-    }
+    if (!sharpLib) return b64;
     try {
-      const buf = decodeBase64(rawBase64);
+      const buf = Buffer.from(b64, 'base64');
+      const meta = await sharpLib(buf).metadata();
+      const w = meta?.width || 0;
+      const h = meta?.height || 0;
+      if (meta?.format === 'jpeg' && w > 0 && h > 0 && Math.max(w, h) <= maxSide && buf.length <= 280_000) {
+        // Cố ý truyền nguyên JPEG gốc <=768px: cùng 1 tile vision (258 token) nhưng gấp đôi độ chi tiết so với 512px Q84!
+        return b64;
+      }
       const out = await sharpLib(buf)
         .removeAlpha()
         .resize(maxSide, maxSide, { fit: 'inside', withoutEnlargement: true })
-        .jpeg({ quality: 84, mozjpeg: false })
+        .jpeg({ quality: 92, chromaSubsampling: '4:4:4', mozjpeg: false })
         .toBuffer();
       return out.toString('base64');
     } catch {
-      const comma = rawBase64.indexOf(',');
-      return comma >= 0 ? rawBase64.slice(comma + 1) : rawBase64;
+      return b64;
     }
   }
 
@@ -200,7 +276,7 @@ class GeminiCardVisionService {
     const tStart = Date.now();
     const { key } = this.getActiveApiKey();
     if (!key) {
-      throw new Error('Chưa nhập Gemini API Key. Nhấn nút 🔑 Cài Key Gemini trên bảng AI để dán API Key.');
+      throw new Error('Chưa nhập Gemini API Key. Nhấn nút Cài Key trên bảng AI để dán API Key.');
     }
 
     const mode: 'sniper' | 'full' = req.mode === 'full' ? 'full' : 'sniper';
@@ -209,43 +285,40 @@ class GeminiCardVisionService {
       throw new Error('Không có hình ảnh nào được gửi lên.');
     }
 
-    const primaryModel = GEMINI_MODELS[preset] || GEMINI_MODELS['gemini-lite'];
-    const secondaryModel = preset === 'gemini-lite' ? GEMINI_MODELS['gemini-flash'] : GEMINI_MODELS['gemini-lite'];
-    // Tự động fallback tức thì khi model chính gặp 404 (ngừng hỗ trợ) hoặc 503 (quá tải giờ cao điểm)
-    const attemptChain: GeminiModelSpec[] = [primaryModel, secondaryModel, GEMINI_LAST_RESORT];
+    const attemptChain = GEMINI_CHAINS[preset] || GEMINI_CHAINS['gemini-lite'];
     const centerIdx = frames.length === 3 ? 1 : 0;
 
-    // Send 1 frame (center click T=0ms) + 1 compensated past frame (index 0) when 3-frame burst is supplied
-    // Keeps upload ~35-55KB total so round-trip latency stays ultra-fast while rescuing blurred click frames!
-    const selectedIndices: number[] = mode === 'sniper' && frames.length >= 2
-      ? (centerIdx === 1 ? [1, 0] : [0])
-      : [centerIdx];
+    // Cố ý CHỈ gửi duy nhất 1 khung chính tại thời điểm bấm (T=0ms) -> KHÔNG trộn T-180ms dễ dính lá bài cũ!
+    const maxSide = mode === 'full' ? 1024 : 768;
+    const targetB64 = await this.prepareFrameForGemini(frames[centerIdx], maxSide);
 
-    const maxSide = mode === 'full' ? 896 : 512;
-    const jpegParts = await Promise.all(
-      selectedIndices.map(async (idx) => ({
-        inlineData: {
-          mimeType: 'image/jpeg',
-          data: await this.compressFrameForGemini(frames[idx], maxSide)
-        }
-      }))
-    );
-
+    // Không chèn ví dụ mã bài cụ thể ("10D","2C"...) để triệt tiêu thiên vị bịa bài khi ảnh mờ/trống!
     const promptText = mode === 'full'
-      ? 'Identify every readable playing card face in the image (any rotation/angle). Return ONLY JSON: {"cards":["CODE"],"conf":0.95}. CODE = Rank(A,2,3,4,5,6,7,8,9,10,J,Q,K)+Suit(S=♠,C=♣,D=♦,H=♥), e.g. "10D","2C","KH","AS". If none readable, return {"cards":[],"conf":0}.'
-      : (selectedIndices.length > 1
-          ? 'These are 2 consecutive frames of the same playing card (may be rotated 0-360 deg, tilted, partial corner, or motion-blurred; use corner index and/or count suit pips on the card face). Return ONLY JSON for the main card: {"cards":["CODE"],"conf":0.95} where CODE = Rank(A,2,3,4,5,6,7,8,9,10,J,Q,K)+Suit(S=♠,C=♣,D=♦,H=♥), e.g. "10D","2C","KH","AS". If unreadable, return {"cards":[],"conf":0}.'
-          : 'Identify the main playing card in this image (may be rotated 0-360 deg, tilted, partial corner, or motion-blurred; use corner index and/or count suit pips on the card face). Return ONLY JSON: {"cards":["CODE"],"conf":0.95} where CODE = Rank(A,2,3,4,5,6,7,8,9,10,J,Q,K)+Suit(S=♠,C=♣,D=♦,H=♥), e.g. "10D","2C","KH","AS". If unreadable, return {"cards":[],"conf":0}.');
+      ? [
+          'Identify every clearly readable playing card face in this image (any rotation 0-360 deg).',
+          'Distinguish spades (black pointed spear) vs clubs (black 3-round-leaf clover), diamonds (red sharp 4-point rhombus) vs hearts (red rounded 2-lobe heart), and 6 vs 9 carefully.',
+          'If no card face is clearly readable, set readable=false and cards=[]. NEVER guess unreadable cards.',
+          'Return ONLY JSON: {"readable":boolean,"cards":["<RANK><S|C|D|H>"],"conf":0.0} where RANK is one of A,2,3,4,5,6,7,8,9,10,J,Q,K.'
+        ].join(' ')
+      : [
+          'You are an expert playing-card verifier. Inspect ONLY the single playing card closest to the EXACT CENTER of this image (may be rotated 0-360 deg, upside-down, tilted, partial corner, or motion-blurred).',
+          'Step 1: Read the corner rank character(s) (A,2,3,4,5,6,7,8,9,10,J,Q,K). Beware 6 vs 9 (check orientation/underline/pip layout); 10 has two digits; J/Q/K have court portraits.',
+          'Step 2: Identify suit_shape carefully: spades=black pointed spearhead with single stem, clubs=black 3-round-leaf clover, diamonds=red sharp 4-point rhombus, hearts=red rounded 2-lobe heart.',
+          'Step 3: If center suit pips are visible (especially when the corner is motion-blurred), count the exact number of center pips to verify the rank.',
+          'Step 4: If NO playing card face is clearly readable (empty table, hand only, card back, or too blurry to tell), set readable=false and card="NONE". NEVER guess randomly.',
+          'Return ONLY compact JSON: {"readable":boolean,"corner":"RANK_OR_EMPTY","suit_shape":"spades|clubs|diamonds|hearts|none","pips":0,"card":"<RANK><S|C|D|H> or NONE","conf":0.0}'
+        ].join(' ');
 
     let apiResp: any = null;
-    let modelInfo: GeminiModelSpec = primaryModel;
+    let modelInfo: GeminiModelSpec = attemptChain[0];
     let lastErr: Error | null = null;
+    let hitRateLimit = false;
 
     for (let attemptIdx = 0; attemptIdx < attemptChain.length; attemptIdx++) {
       const candidate = attemptChain[attemptIdx];
       const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(candidate.id)}:generateContent?key=${encodeURIComponent(key)}`;
       const controller = new AbortController();
-      const timeoutMs = attemptIdx === 0 ? 5500 : 7500;
+      const timeoutMs = attemptIdx === 0 ? (preset === 'gemini-flash' ? 7500 : 6000) : 8000;
       const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
       try {
@@ -257,14 +330,16 @@ class GeminiCardVisionService {
             contents: [
               {
                 role: 'user',
-                parts: [...jpegParts, { text: promptText }]
+                parts: [
+                  { inlineData: { mimeType: 'image/jpeg', data: targetB64 } },
+                  { text: promptText }
+                ]
               }
             ],
             generationConfig: {
               temperature: 0,
-              maxOutputTokens: mode === 'full' ? 96 : 40,
+              maxOutputTokens: mode === 'full' ? Math.max(160, candidate.maxOutputTokens) : candidate.maxOutputTokens,
               responseMimeType: 'application/json',
-              // CRITICAL: Disable internal reasoning completely (0 thinking tokens) for instant lowest-latency output!
               thinkingConfig: candidate.thinkingConfig
             }
           })
@@ -277,16 +352,18 @@ class GeminiCardVisionService {
         }
 
         const errBody = await response.text().catch(() => '');
-        // Only hard-fail immediately on bad API key (401/403); retry fallback model on 404/500/503/400!
         if (response.status === 401 || response.status === 403) {
           throw new Error(`Gemini API Key không hợp lệ hoặc bị từ chối (${response.status}).`);
         }
-        if (response.status === 429 && attemptIdx === attemptChain.length - 1) {
-          throw new Error('Gemini API chạm giới hạn tần suất (429). Chờ vài giây hoặc chuyển sang Local YOLO.');
+        if (response.status === 429) {
+          hitRateLimit = true;
+          if (attemptIdx === attemptChain.length - 1) {
+            throw new Error('Gemini API chạm giới hạn tần suất Free Tier (429). Chuyển sang chế độ Lai (Local+Gemini) hoặc chờ vài giây.');
+          }
         }
         lastErr = new Error(`Gemini ${candidate.id} (${response.status}): ${errBody.slice(0, 120)}`);
       } catch (err: any) {
-        if (err?.message?.includes('không hợp lệ') || err?.message?.includes('bị từ chối')) {
+        if (err?.message?.includes('không hợp lệ') || err?.message?.includes('bị từ chối') || err?.message?.includes('429')) {
           throw err;
         }
         lastErr = err?.name === 'AbortError'
@@ -298,6 +375,9 @@ class GeminiCardVisionService {
     }
 
     if (!apiResp) {
+      if (hitRateLimit) {
+        throw new Error('Gemini API chạm giới hạn tần suất Free Tier (429). Chuyển sang chế độ Lai (Local+Gemini) hoặc chờ vài giây.');
+      }
       throw lastErr || new Error('Không thể kết nối tới Gemini API lúc này.');
     }
 
@@ -305,49 +385,83 @@ class GeminiCardVisionService {
       apiResp?.candidates?.[0]?.content?.parts
         ?.map((p: any) => (typeof p?.text === 'string' ? p.text : ''))
         .join('') || '';
+    const thoughtsTokens: number = apiResp?.usageMetadata?.thoughtsTokenCount ?? 0;
 
     let parsedCodes: string[] = [];
-    let parsedConf = 0.92;
+    let parsedConf = 0.88;
+    let pipsDetected = 1;
+    let rejectedLowConf = false;
 
     try {
       const cleaned = rawText.replace(/```json|```/gi, '').trim();
       const obj = JSON.parse(cleaned);
-      if (Array.isArray(obj?.cards)) {
+      if (typeof obj?.conf === 'number' && Number.isFinite(obj.conf)) {
+        parsedConf = Math.max(0, Math.min(0.99, obj.conf));
+      }
+      if (typeof obj?.pips === 'number' && Number.isFinite(obj.pips) && obj.pips > 0) {
+        pipsDetected = Math.min(10, Math.round(obj.pips));
+      }
+
+      if (obj?.readable === false) {
+        parsedCodes = [];
+      } else if (Array.isArray(obj?.cards)) {
         parsedCodes = obj.cards
           .map((c: any) => normalizeCardCode(String(c)))
           .filter((c: string | null): c is string => Boolean(c));
-      } else if (typeof obj?.card === 'string' || typeof obj?.c === 'string') {
-        const one = normalizeCardCode(String(obj.card || obj.c));
-        if (one) parsedCodes = [one];
+      } else {
+        let code = typeof obj?.card === 'string'
+          ? normalizeCardCode(obj.card)
+          : (typeof obj?.c === 'string' ? normalizeCardCode(obj.c) : null);
+
+        const shapeKey = typeof obj?.suit_shape === 'string' ? obj.suit_shape.trim().toLowerCase() : '';
+        const visualSuit = SUIT_SHAPE_MAP[shapeKey] || null;
+        const cornerRank = typeof obj?.corner === 'string' ? normalizeRank(obj.corner) : null;
+
+        // Đối chiếu nhất quán giữa hình chất đã mô tả (suit_shape) và mã chốt cuối (card)
+        if (!code && cornerRank && visualSuit) {
+          code = normalizeCardCode(`${cornerRank}${visualSuit}`);
+        } else if (code && visualSuit) {
+          const codeSuit = code.slice(-1);
+          const codeRank = code.slice(0, -1);
+          if (codeSuit !== visualSuit) {
+            const fixed = normalizeCardCode(`${codeRank}${visualSuit}`);
+            if (fixed) code = fixed;
+          }
+        }
+        if (code) parsedCodes = [code];
       }
-      if (typeof obj?.conf === 'number' && Number.isFinite(obj.conf)) {
-        parsedConf = Math.max(0.5, Math.min(0.99, obj.conf));
+
+      // Lọc bỏ kết quả đoán bừa độ tin cậy thấp dưới ngưỡng an toàn
+      if (parsedCodes.length > 0 && parsedConf < MIN_GEMINI_CONFIDENCE) {
+        parsedCodes = [];
+        rejectedLowConf = true;
       }
     } catch {
-      // Fallback regex extraction if model returned plain text like "10D" or "2C"
-      const matches = rawText.toUpperCase().match(/\b(10|[2-9AJQK])([SCDH♠♣♦♥])\b/g) || [];
-      parsedCodes = matches
-        .map((m) => normalizeCardCode(m))
-        .filter((c): c is string => Boolean(c));
+      // Fallback regex extraction if JSON was slightly truncated
+      if (!/"readable"\s*:\s*false/i.test(rawText)) {
+        const matches = rawText.toUpperCase().match(/\b(10|[2-9AJQK])([SCDH♠♣♦♥])\b/g) || [];
+        parsedCodes = matches
+          .map((m) => normalizeCardCode(m))
+          .filter((c): c is string => Boolean(c));
+      }
     }
 
-    // Deduplicate while preserving order
     const uniqueCodes = Array.from(new Set(parsedCodes));
     const elapsedMs = Date.now() - tStart;
 
     const cards: DetectedCard[] = uniqueCodes.map((code) => {
       const meta = parseCardMeta(code);
+      const clampedConf = Math.max(0.5, Math.min(0.99, parsedConf));
       return {
         ...meta,
-        confidence: Number(parsedConf.toFixed(4)),
-        rawMaxConf: Number(parsedConf.toFixed(4)),
+        confidence: Number(clampedConf.toFixed(4)),
+        rawMaxConf: Number(clampedConf.toFixed(4)),
         votes: 1,
         totalModels: 1,
         modelNames: [modelInfo.label],
-        frameVotes: selectedIndices.length,
+        frameVotes: 1,
         totalFrames: frames.length,
-        pipsDetected: 1,
-        // Subtle centered frame box when VLM identifies whole card
+        pipsDetected,
         box: { x1: 0.08, y1: 0.08, x2: 0.92, y2: 0.92 }
       };
     });
@@ -368,6 +482,8 @@ class GeminiCardVisionService {
       elapsedMs: idx === centerIdx ? elapsedMs : 0
     }));
 
+    const passTag = `${modelInfo.isFallback ? 'FALLBACK:' : ''}${modelInfo.id}:t=${thoughtsTokens}${rejectedLowConf ? ':low_conf_filtered' : ''}`;
+
     return {
       ok: true,
       cards,
@@ -379,7 +495,7 @@ class GeminiCardVisionService {
       totalParamsM: 0,
       mode,
       quality: preset === 'gemini-lite' ? 'fast' : 'ultra',
-      passesRun: [`${preset}:zero_think(${selectedIndices.length}f)`]
+      passesRun: [passTag]
     };
   }
 }

@@ -137,7 +137,7 @@ aiRouter.post('/warmup', authMiddleware, aiLabMiddleware, async (_req: AuthReque
   }
 });
 
-// POST /api/ai/detect-cards — Supports external Gemini (zero-thinking instant!) OR local 3-Model ONNX Ensemble
+// POST /api/ai/detect-cards — Supports Hybrid (Local YOLO + Gemini rescue), Gemini Nhanh/Chuẩn, OR Local 3-Model ONNX Ensemble
 aiRouter.post('/detect-cards', authMiddleware, aiLabMiddleware, async (req: AuthRequest, res: Response) => {
   try {
     const { frames, image, timestamps, mode, quality, autoRotate, confThreshold, engine } = req.body || {};
@@ -161,6 +161,108 @@ aiRouter.post('/detect-cards', authMiddleware, aiLabMiddleware, async (req: Auth
     if (engine === 'gemini-lite' || engine === 'gemini-flash') {
       const result = await geminiCardVision.detectCards(reqOpts, engine);
       return res.json(result);
+    }
+
+    if (engine === 'hybrid') {
+      const localReady = cardVisionAI.getStatus().ready;
+      const geminiConfigured = geminiCardVision.getStatus().configured;
+
+      if (!localReady && geminiConfigured) {
+        const gemOnly = await geminiCardVision.detectCards(reqOpts, 'gemini-flash');
+        return res.json({
+          ...gemOnly,
+          passesRun: ['hybrid:gemini_only', ...gemOnly.passesRun]
+        });
+      }
+
+      if (!localReady && !geminiConfigured) {
+        throw new Error('Chế độ Lai cần ít nhất Local AI đã cài hoặc Gemini API Key.');
+      }
+
+      // Bước 1: Chạy Local 3-AI YOLO trước (~0.4-0.7s, miễn phí, không bị giới hạn 429, cực chuẩn ở ảnh rõ góc)
+      const localRes = await cardVisionAI.detectCards(reqOpts);
+      const lp = localRes.primaryCard;
+      const localStrong = Boolean(
+        lp && (
+          (lp.votes >= 2 && lp.confidence >= 0.74) ||
+          lp.confidence >= 0.86
+        )
+      );
+
+      if (!geminiConfigured) {
+        return res.json({
+          ...localRes,
+          passesRun: ['hybrid:local_no_key', ...localRes.passesRun]
+        });
+      }
+
+      if (reqOpts.mode === 'sniper' && localStrong) {
+        return res.json({
+          ...localRes,
+          passesRun: ['hybrid:local_lock', ...localRes.passesRun]
+        });
+      }
+
+      // Bước 2: Local chưa chắc hoặc ra Trống (ví dụ bài bay mờ 10♦ cần đếm chấm) -> Cứu bằng Gemini 2.5 Chuẩn (Think-128)
+      try {
+        const gemRes = await geminiCardVision.detectCards(reqOpts, 'gemini-flash');
+        const gp = gemRes.primaryCard;
+        const totalMs = localRes.elapsedMs + gemRes.elapsedMs;
+
+        if (gp && lp && gp.code === lp.code) {
+          // Đồng thuận cả Local YOLO lẫn Gemini -> tin cậy tuyệt đối!
+          const boostedConf = Number(Math.min(0.99, Math.max(lp.confidence, gp.confidence) + 0.05).toFixed(4));
+          const mergedPrimary = {
+            ...lp,
+            confidence: boostedConf,
+            rawMaxConf: Math.max(lp.rawMaxConf, gp.rawMaxConf),
+            votes: lp.votes + 1,
+            totalModels: lp.totalModels + 1,
+            modelNames: [...lp.modelNames, ...gemRes.modelsUsed]
+          };
+          const mergedCards = [mergedPrimary, ...localRes.cards.filter((c) => c.code !== mergedPrimary.code)];
+          return res.json({
+            ...localRes,
+            cards: mergedCards,
+            primaryCard: mergedPrimary,
+            elapsedMs: totalMs,
+            modelsUsed: [...localRes.modelsUsed, ...gemRes.modelsUsed],
+            passesRun: ['hybrid:consensus', ...localRes.passesRun, ...gemRes.passesRun]
+          });
+        }
+
+        if (gp) {
+          return res.json({
+            ...gemRes,
+            elapsedMs: totalMs,
+            passesRun: ['hybrid:gemini_rescue', ...gemRes.passesRun]
+          });
+        }
+
+        // Gemini xác nhận không rõ mặt bài -> chỉ giữ kết quả Local nếu khá tự tin, ngược lại trả Trống để không đoán bừa
+        if (lp && lp.confidence >= 0.65) {
+          return res.json({
+            ...localRes,
+            elapsedMs: totalMs,
+            passesRun: ['hybrid:local_kept', ...localRes.passesRun]
+          });
+        }
+
+        return res.json({
+          ...localRes,
+          cards: [],
+          primaryCard: null,
+          elapsedMs: totalMs,
+          passesRun: ['hybrid:both_empty', ...localRes.passesRun, ...gemRes.passesRun]
+        });
+      } catch (gemErr: any) {
+        // Nếu Gemini 429 hoặc mất mạng -> vẫn trả mượt kết quả của Local thay vì báo lỗi đỏ!
+        console.warn('[Hybrid] Gemini rescue failed, fallback to Local:', gemErr?.message || gemErr);
+        return res.json({
+          ...localRes,
+          passesRun: ['hybrid:gemini_err_fallback_local', ...localRes.passesRun]
+        });
+      }
     }
 
     const result = await cardVisionAI.detectCards(reqOpts);
