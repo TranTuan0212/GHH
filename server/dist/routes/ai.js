@@ -166,11 +166,14 @@ exports.aiRouter.post('/detect-cards', auth_1.authMiddleware, aiLabMiddleware, a
             if (!localReady && !geminiConfigured) {
                 throw new Error('Chế độ Lai cần ít nhất Local AI đã cài hoặc Gemini API Key.');
             }
-            // Bước 1: Chạy Local 3-AI YOLO trước (~0.4-0.7s, miễn phí, không bị giới hạn 429, cực chuẩn ở ảnh rõ góc)
+            // Bước 1: Chạy Local 3-AI YOLO trước (~0.4-0.7s, miễn phí, không bị giới hạn 429)
             const localRes = await cardVisionAI_1.cardVisionAI.detectCards(reqOpts);
             const lp = localRes.primaryCard;
-            const localStrong = Boolean(lp && ((lp.votes >= 2 && lp.confidence >= 0.74) ||
-                lp.confidence >= 0.86));
+            const isCourtCard = Boolean(lp && (lp.rank === 'J' || lp.rank === 'Q' || lp.rank === 'K'));
+            // Cố ý siết chặt ngưỡng khóa Local cho bài hình J/Q/K (phải đủ cả 3/3 AI >= 88%) để bộ YOLO không tự chốt nhầm trên bộ bài VN -> luôn gửi G-Chuẩn (Gemini 3 High-Res) kiểm chéo!
+            const localStrong = Boolean(lp && (isCourtCard
+                ? (lp.votes >= 3 && lp.confidence >= 0.88)
+                : ((lp.votes >= 2 && lp.confidence >= 0.74) || lp.confidence >= 0.86)));
             if (!geminiConfigured) {
                 return res.json({
                     ...localRes,

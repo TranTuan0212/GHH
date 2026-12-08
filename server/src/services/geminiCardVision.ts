@@ -9,53 +9,58 @@ interface GeminiModelSpec {
   label: string;
   thinkingConfig: Record<string, any>;
   maxOutputTokens: number;
+  mediaResolution?: 'MEDIA_RESOLUTION_HIGH';
   isFallback?: boolean;
 }
 
 const GEMINI_CHAINS: Record<GeminiModelPreset, GeminiModelSpec[]> = {
-  // G-Nhanh: Gemini 2.5 Flash (0-Think) + kiểm tra trực quan theo cấu trúc (~1.0-1.4s)
+  // G-Nhanh: Gemini 2.5 Flash High-Res (0-Think + 1476 vision tokens + soi chân dung J/Q/K) ~1.5-2.2s
   'gemini-lite': [
     {
       id: 'gemini-2.5-flash',
-      label: 'Gemini 2.5 Nhanh',
+      label: 'Gemini 2.5 High-Res',
       thinkingConfig: { thinkingBudget: 0 },
-      maxOutputTokens: 120
+      mediaResolution: 'MEDIA_RESOLUTION_HIGH',
+      maxOutputTokens: 180
+    },
+    {
+      id: 'gemini-3-flash-preview',
+      label: 'Gemini 3 Flash (Dự phòng)',
+      thinkingConfig: { thinkingLevel: 'low' },
+      mediaResolution: 'MEDIA_RESOLUTION_HIGH',
+      maxOutputTokens: 240,
+      isFallback: true
     },
     {
       id: 'gemini-3.5-flash-lite',
       label: 'Gemini 3.5 Lite (Dự phòng)',
       thinkingConfig: { thinkingLevel: 'minimal' },
-      maxOutputTokens: 120,
-      isFallback: true
-    },
-    {
-      id: 'gemini-flash-lite-latest',
-      label: 'Gemini Lite (Dự phòng)',
-      thinkingConfig: { thinkingLevel: 'minimal' },
-      maxOutputTokens: 120,
+      maxOutputTokens: 180,
       isFallback: true
     }
   ],
-  // G-Chuẩn: Gemini 2.5 Flash (Think-128) — suy nghĩ siêu ngắn ~0.5s để đếm chấm 6/7/8/9/10 & phân biệt ♣/♠, ♦/♥ cực chuẩn (~1.5-2.2s)
+  // G-Chuẩn: Gemini 3 Flash High-Res (đã đo 1.54-2.6s, tách riêng hạn mức RPM với 2.5 Flash, chuyên trị J/Q/K mờ/nghiêng/che góc!)
   'gemini-flash': [
     {
-      id: 'gemini-2.5-flash',
-      label: 'Gemini 2.5 Chuẩn',
-      thinkingConfig: { thinkingBudget: 128 },
+      id: 'gemini-3-flash-preview',
+      label: 'Gemini 3 High-Res',
+      thinkingConfig: { thinkingLevel: 'low' },
+      mediaResolution: 'MEDIA_RESOLUTION_HIGH',
       maxOutputTokens: 320
+    },
+    {
+      id: 'gemini-2.5-flash',
+      label: 'Gemini 2.5 High-Res (Dự phòng)',
+      thinkingConfig: { thinkingBudget: 0 },
+      mediaResolution: 'MEDIA_RESOLUTION_HIGH',
+      maxOutputTokens: 200,
+      isFallback: true
     },
     {
       id: 'gemini-3.5-flash-lite',
       label: 'Gemini 3.5 Lite (Dự phòng)',
       thinkingConfig: { thinkingLevel: 'low' },
-      maxOutputTokens: 320,
-      isFallback: true
-    },
-    {
-      id: 'gemini-flash-lite-latest',
-      label: 'Gemini Lite (Dự phòng)',
-      thinkingConfig: { thinkingLevel: 'low' },
-      maxOutputTokens: 320,
+      maxOutputTokens: 240,
       isFallback: true
     }
   ]
@@ -96,6 +101,18 @@ const SUIT_SHAPE_MAP: Record<string, 'S' | 'C' | 'D' | 'H'> = {
   '♥': 'H'
 };
 
+const PORTRAIT_RANK_MAP: Record<string, 'J' | 'Q' | 'K'> = {
+  jack_clean_shaven: 'J',
+  jack: 'J',
+  j: 'J',
+  queen_woman_rose: 'Q',
+  queen: 'Q',
+  q: 'Q',
+  king_bearded_crown: 'K',
+  king: 'K',
+  k: 'K'
+};
+
 const VALID_RANKS = new Set<string>(['A', '2', '3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K']);
 
 // Ngưỡng tin cậy tối thiểu để lọc các lượt đoán bừa khi ảnh quá mờ/không rõ lá bài
@@ -132,7 +149,6 @@ function normalizeCardCode(raw: string): string | null {
   if (!raw || typeof raw !== 'string') return null;
   let s = raw.trim().toUpperCase().replace(/\s+/g, '');
   if (!s || s === 'NONE' || s === 'NULL' || s === 'EMPTY' || s === 'UNREADABLE') return null;
-  // Support unicode suit symbols if model outputs e.g. "10♦", "2♣", "K♥", "A♠"
   s = s
     .replace(/♠/g, 'S')
     .replace(/♣/g, 'C')
@@ -145,7 +161,11 @@ function normalizeCardCode(raw: string): string | null {
 
 function normalizeRank(raw: string): string | null {
   if (!raw || typeof raw !== 'string') return null;
-  const s = raw.trim().toUpperCase().replace(/[^0-9AJQKT]/g, '');
+  let s = raw.trim().toUpperCase().replace(/[^0-9AJQKT]/g, '');
+  // Model đôi khi điền nguyên "QS" vào trường corner -> tách lấy rank "Q"
+  if (s.length >= 2 && /[SCDH]$/.test(s) && VALID_RANKS.has(s.slice(0, -1))) {
+    s = s.slice(0, -1);
+  }
   if (s === '1') return 'A';
   if (s === 'T') return '10';
   return VALID_RANKS.has(s) ? s : null;
@@ -235,14 +255,14 @@ class GeminiCardVisionService {
       maskedKey: maskApiKey(key),
       source,
       models: {
-        lite: `${GEMINI_CHAINS['gemini-lite'][0].id} (0-Think)`,
-        flash: `${GEMINI_CHAINS['gemini-flash'][0].id} (Think-128)`
+        lite: `${GEMINI_CHAINS['gemini-lite'][0].id} (High-Res)`,
+        flash: `${GEMINI_CHAINS['gemini-flash'][0].id} (High-Res)`
       }
     };
   }
 
   /**
-   * Giữ nguyên JPEG sắc nét <=768px từ trình duyệt (0% nén lại lần 2 -> không làm bết chất ♣/♠, ♦/♥!).
+   * Giữ nguyên JPEG sắc nét <=768px từ trình duyệt (0% nén lại lần 2 -> không làm bết chữ J/Q/K và chấm chất!).
    * Chỉ resize/chuyển JPEG 4:4:4 Q92 khi ảnh vượt quá maxSide hoặc là PNG/WebP tải lên.
    */
   private async prepareFrameForGemini(rawBase64: string, maxSide: number): Promise<string> {
@@ -255,7 +275,6 @@ class GeminiCardVisionService {
       const w = meta?.width || 0;
       const h = meta?.height || 0;
       if (meta?.format === 'jpeg' && w > 0 && h > 0 && Math.max(w, h) <= maxSide && buf.length <= 280_000) {
-        // Cố ý truyền nguyên JPEG gốc <=768px: cùng 1 tile vision (258 token) nhưng gấp đôi độ chi tiết so với 512px Q84!
         return b64;
       }
       const out = await sharpLib(buf)
@@ -292,21 +311,26 @@ class GeminiCardVisionService {
     const maxSide = mode === 'full' ? 1024 : 768;
     const targetB64 = await this.prepareFrameForGemini(frames[centerIdx], maxSide);
 
-    // Không chèn ví dụ mã bài cụ thể ("10D","2C"...) để triệt tiêu thiên vị bịa bài khi ảnh mờ/trống!
+    // Không chèn ví dụ mã bài cụ thể; bổ sung quy tắc chuyên biệt nhận diện nét chữ + chân dung J vs Q vs K!
     const promptText = mode === 'full'
       ? [
           'Identify every clearly readable playing card face in this image (any rotation 0-360 deg).',
+          'For court cards carefully distinguish J (clean-shaven young man + flat cap), Q (woman + veil + flower/rose), and K (bearded man + big gold crown + sword/axe), plus exact corner letter J/Q/K.',
           'Distinguish spades (black pointed spear) vs clubs (black 3-round-leaf clover), diamonds (red sharp 4-point rhombus) vs hearts (red rounded 2-lobe heart), and 6 vs 9 carefully.',
           'If no card face is clearly readable, set readable=false and cards=[]. NEVER guess unreadable cards.',
-          'Return ONLY JSON: {"readable":boolean,"cards":["<RANK><S|C|D|H>"],"conf":0.0} where RANK is one of A,2,3,4,5,6,7,8,9,10,J,Q,K.'
+          'Return ONLY a single JSON object: {"readable":boolean,"cards":["<RANK><S|C|D|H>"],"conf":0.0} where RANK is one of A,2,3,4,5,6,7,8,9,10,J,Q,K.'
         ].join(' ')
       : [
           'You are an expert playing-card verifier. Inspect ONLY the single playing card closest to the EXACT CENTER of this image (may be rotated 0-360 deg, upside-down, tilted, partial corner, or motion-blurred).',
-          'Step 1: Read the corner rank character(s) (A,2,3,4,5,6,7,8,9,10,J,Q,K). Beware 6 vs 9 (check orientation/underline/pip layout); 10 has two digits; J/Q/K have court portraits.',
-          'Step 2: Identify suit_shape carefully: spades=black pointed spearhead with single stem, clubs=black 3-round-leaf clover, diamonds=red sharp 4-point rhombus, hearts=red rounded 2-lobe heart.',
-          'Step 3: If center suit pips are visible (especially when the corner is motion-blurred), count the exact number of center pips to verify the rank.',
-          'Step 4: If NO playing card face is clearly readable (empty table, hand only, card back, or too blurry to tell), set readable=false and card="NONE". NEVER guess randomly.',
-          'Return ONLY compact JSON: {"readable":boolean,"corner":"RANK_OR_EMPTY","suit_shape":"spades|clubs|diamonds|hearts|none","pips":0,"card":"<RANK><S|C|D|H> or NONE","conf":0.0}'
+          'CRITICAL RULES FOR FACE/COURT CARDS (J vs Q vs K) — NEVER confuse J, Q, and K:',
+          '- J (Jack): YOUNG CLEAN-SHAVEN MAN (NO beard, NO mustache), flat cap/beret/feather hat (NO tall gold crown), NO rose; corner letter J has a single stem curving left into a bottom hook.',
+          '- Q (Queen): WOMAN (NO beard), headdress/veil/small tiara, holds a FLOWER/ROSE in hand; corner letter Q is a closed oval/circle O with a short diagonal tail at bottom-right.',
+          '- K (King): BEARDED MAN (full beard + mustache), LARGE GOLD CROWN, holds a SWORD or BATTLE AXE; corner letter K has a straight vertical bar on left + two angled diagonal arms meeting the middle.',
+          'Inspect BOTH the corner letter AND the court portrait features before choosing J, Q, or K.',
+          'For number cards (A,2..10): read the corner rank AND count center suit pips when visible (especially when corner is blurred); distinguish 6 vs 9 by orientation/underline/pip layout.',
+          'Suit shapes: spades=black pointed spearhead with single stem, clubs=black 3-round-leaf clover, diamonds=red sharp 4-point rhombus, hearts=red rounded 2-lobe heart.',
+          'If NO playing card face is clearly readable (empty table, hand only, card back, or too blurry to be sure), set readable=false and card="NONE". NEVER guess randomly.',
+          'Return ONLY a single JSON object (NOT an array): {"readable":boolean,"corner":"RANK_OR_EMPTY","portrait":"none|jack_clean_shaven|queen_woman_rose|king_bearded_crown","suit_shape":"spades|clubs|diamonds|hearts|none","pips":0,"card":"<RANK><S|C|D|H> or NONE","conf":0.0}'
         ].join(' ');
 
     let apiResp: any = null;
@@ -318,8 +342,19 @@ class GeminiCardVisionService {
       const candidate = attemptChain[attemptIdx];
       const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(candidate.id)}:generateContent?key=${encodeURIComponent(key)}`;
       const controller = new AbortController();
-      const timeoutMs = attemptIdx === 0 ? (preset === 'gemini-flash' ? 7500 : 6000) : 8000;
+      const timeoutMs = attemptIdx === 0 ? (preset === 'gemini-flash' ? 8000 : 6500) : 8000;
       const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+
+      const genCfg: Record<string, any> = {
+        temperature: 0,
+        maxOutputTokens: mode === 'full' ? Math.max(180, candidate.maxOutputTokens) : candidate.maxOutputTokens,
+        responseMimeType: 'application/json',
+        thinkingConfig: candidate.thinkingConfig
+      };
+      // Bật độ phân giải thị giác cao (1476 vision tokens thay vì 258) -> tăng vượt bậc độ nét nét chữ J/Q/K và chi tiết chân dung!
+      if (candidate.mediaResolution) {
+        genCfg.mediaResolution = candidate.mediaResolution;
+      }
 
       try {
         const response = await fetch(endpoint, {
@@ -336,12 +371,7 @@ class GeminiCardVisionService {
                 ]
               }
             ],
-            generationConfig: {
-              temperature: 0,
-              maxOutputTokens: mode === 'full' ? Math.max(160, candidate.maxOutputTokens) : candidate.maxOutputTokens,
-              responseMimeType: 'application/json',
-              thinkingConfig: candidate.thinkingConfig
-            }
+            generationConfig: genCfg
           })
         });
 
@@ -394,7 +424,10 @@ class GeminiCardVisionService {
 
     try {
       const cleaned = rawText.replace(/```json|```/gi, '').trim();
-      const obj = JSON.parse(cleaned);
+      const rawObj = JSON.parse(cleaned);
+      // Cố ý giải bọc mảng [ { ... } ] nếu Gemini tự bọc JSON object trong array (tránh bỏ sót thành Trống!)
+      const obj = Array.isArray(rawObj) ? (rawObj[0] || {}) : rawObj;
+
       if (typeof obj?.conf === 'number' && Number.isFinite(obj.conf)) {
         parsedConf = Math.max(0, Math.min(0.99, obj.conf));
       }
@@ -416,28 +449,36 @@ class GeminiCardVisionService {
         const shapeKey = typeof obj?.suit_shape === 'string' ? obj.suit_shape.trim().toLowerCase() : '';
         const visualSuit = SUIT_SHAPE_MAP[shapeKey] || null;
         const cornerRank = typeof obj?.corner === 'string' ? normalizeRank(obj.corner) : null;
+        const portraitKey = typeof obj?.portrait === 'string' ? obj.portrait.trim().toLowerCase() : '';
+        const portraitRank = PORTRAIT_RANK_MAP[portraitKey] || null;
 
-        // Đối chiếu nhất quán giữa hình chất đã mô tả (suit_shape) và mã chốt cuối (card)
-        if (!code && cornerRank && visualSuit) {
-          code = normalizeCardCode(`${cornerRank}${visualSuit}`);
-        } else if (code && visualSuit) {
-          const codeSuit = code.slice(-1);
-          const codeRank = code.slice(0, -1);
-          if (codeSuit !== visualSuit) {
-            const fixed = normalizeCardCode(`${codeRank}${visualSuit}`);
-            if (fixed) code = fixed;
+        // Đối chiếu nhất quán giữa nét chữ góc, chân dung J/Q/K và hình chất
+        if (!code) {
+          const inferredRank = cornerRank || portraitRank;
+          if (inferredRank && visualSuit) {
+            code = normalizeCardCode(`${inferredRank}${visualSuit}`);
           }
+        } else {
+          let codeRank = code.slice(0, -1);
+          let codeSuit = code.slice(-1);
+          // Nếu góc chữ bị che/trống nhưng chân dung rõ ràng là J/Q/K và lệch với rank chốt -> ưu tiên chân dung
+          if (!cornerRank && portraitRank && (codeRank === 'J' || codeRank === 'Q' || codeRank === 'K') && codeRank !== portraitRank) {
+            codeRank = portraitRank;
+          }
+          if (visualSuit && codeSuit !== visualSuit) {
+            codeSuit = visualSuit;
+          }
+          const reconciled = normalizeCardCode(`${codeRank}${codeSuit}`);
+          if (reconciled) code = reconciled;
         }
         if (code) parsedCodes = [code];
       }
 
-      // Lọc bỏ kết quả đoán bừa độ tin cậy thấp dưới ngưỡng an toàn
       if (parsedCodes.length > 0 && parsedConf < MIN_GEMINI_CONFIDENCE) {
         parsedCodes = [];
         rejectedLowConf = true;
       }
     } catch {
-      // Fallback regex extraction if JSON was slightly truncated
       if (!/"readable"\s*:\s*false/i.test(rawText)) {
         const matches = rawText.toUpperCase().match(/\b(10|[2-9AJQK])([SCDH♠♣♦♥])\b/g) || [];
         parsedCodes = matches
@@ -482,7 +523,8 @@ class GeminiCardVisionService {
       elapsedMs: idx === centerIdx ? elapsedMs : 0
     }));
 
-    const passTag = `${modelInfo.isFallback ? 'FALLBACK:' : ''}${modelInfo.id}:t=${thoughtsTokens}${rejectedLowConf ? ':low_conf_filtered' : ''}`;
+    const resTag = modelInfo.mediaResolution === 'MEDIA_RESOLUTION_HIGH' ? 'hi-res:' : '';
+    const passTag = `${modelInfo.isFallback ? 'FALLBACK:' : ''}${resTag}${modelInfo.id}:t=${thoughtsTokens}${rejectedLowConf ? ':low_conf_filtered' : ''}`;
 
     return {
       ok: true,

@@ -259,7 +259,7 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
                     : 'bg-amber-500/20 border-amber-400/50 text-amber-300'
                 }`}>
                   <span className={`w-1.5 h-1.5 rounded-full ${geminiConfigured ? 'bg-cyan-400 animate-pulse' : 'bg-amber-400'}`} />
-                  {geminiConfigured ? 'Lai: Local + Gemini Chuẩn' : 'Lai (thiếu Key Gemini)'}
+                  {geminiConfigured ? 'Lai: Local + G3 High-Res' : 'Lai (thiếu Key Gemini)'}
                 </span>
               ) : isGeminiMode ? (
                 <span className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-mono font-bold border ${
@@ -269,7 +269,7 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
                 }`}>
                   <span className={`w-1.5 h-1.5 rounded-full ${geminiConfigured ? 'bg-violet-400 animate-pulse' : 'bg-amber-400'}`} />
                   {geminiConfigured
-                    ? (aiEngine === 'gemini-lite' ? 'Gemini 2.5 • Nhanh' : 'Gemini 2.5 • Chuẩn')
+                    ? (aiEngine === 'gemini-lite' ? 'Gemini 2.5 • High-Res' : 'Gemini 3 • High-Res')
                     : 'Chưa cài Key Gemini'}
                 </span>
               ) : aiStatus?.ready ? (
@@ -291,11 +291,11 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
             </div>
             <p className="text-[10px] text-slate-400 truncate">
               {isHybridMode
-                ? `Local YOLO đọc tức thì + tự cứu bài mờ bằng Gemini 2.5 Chuẩn (tiết kiệm quota 429) • Room ${roomName || 'Live'}`
+                ? `Local YOLO đọc bài số nhanh + tự kiểm chéo J/Q/K & bài mờ bằng Gemini 3 High-Res • Room ${roomName || 'Live'}`
                 : isGeminiMode
                   ? (aiEngine === 'gemini-lite'
-                      ? `Gemini 2.5 Nhanh (0-Think + kiểm tra chất/số, ảnh gốc 720px) • Room ${roomName || 'Live'}`
-                      : `Gemini 2.5 Chuẩn (Think-128 đếm chấm 6-10 & phân biệt ♣/♠, ♦/♥) • Room ${roomName || 'Live'}`)
+                      ? `Gemini 2.5 High-Res (nét gấp 5×, soi chân dung J/Q/K & đếm chấm) • Room ${roomName || 'Live'}`
+                      : `Gemini 3 Flash High-Res (chuyên trị J/Q/K, bài mờ & xoay 360°, tách hạn mức 429) • Room ${roomName || 'Live'}`)
                   : `YOLOv8l + LGD3 + LGD4 • VPS ${aiStatus?.cpuCores || 8}C • Room ${roomName || 'Live'}`}
             </p>
           </div>
@@ -313,7 +313,7 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
                     ? 'bg-gradient-to-r from-cyan-600 to-emerald-600 text-white shadow'
                     : 'text-slate-400 hover:text-white'
                 }`}
-                title="Chế độ Lai (Khuyên dùng): Chạy Local 3-AI YOLO trước (~0.5s, miễn phí), chỉ gọi Gemini 2.5 Chuẩn cứu khi ảnh mờ hoặc chưa chắc — chính xác cao nhất và tránh giới hạn 429!"
+                title="Chế độ Lai (Khuyên dùng): Local 3-AI YOLO chốt nhanh bài số (~0.5s, miễn phí), riêng J/Q/K & bài mờ luôn đẩy qua Gemini 3 High-Res kiểm chéo!"
               >
                 <Layers className="w-3 h-3" />
                 <span>Lai</span>
@@ -326,7 +326,7 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
                     ? 'bg-gradient-to-r from-violet-600 to-indigo-600 text-white shadow'
                     : 'text-slate-400 hover:text-white'
                 }`}
-                title="Gemini 2.5 Nhanh (0-Think + kiểm tra trực quan): Tức thì ~1.0-1.4s, giữ nguyên ảnh gốc 720px, không bịa bài khi trống"
+                title="Gemini 2.5 Flash High-Res (0-Think, độ nét thị giác cao 1476 token, soi chân dung J/Q/K)"
               >
                 <Zap className="w-3 h-3" />
                 <span>G-Nhanh</span>
@@ -339,7 +339,7 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
                     ? 'bg-gradient-to-r from-fuchsia-600 to-violet-600 text-white shadow'
                     : 'text-slate-400 hover:text-white'
                 }`}
-                title="Gemini 2.5 Chuẩn (Think-128): Suy nghĩ siêu ngắn (~1.5-2.2s) để đếm chấm 6/7/8/9/10 và phân biệt ♣/♠, ♦/♥ cực chuẩn"
+                title="Gemini 3 Flash High-Res: Chuẩn nhất cho bài hình J/Q/K mờ/nghiêng/che góc (~1.5-2.5s, tách riêng quota RPM với 2.5 Flash)"
               >
                 <Sparkles className="w-3 h-3" />
                 <span>G-Chuẩn</span>
