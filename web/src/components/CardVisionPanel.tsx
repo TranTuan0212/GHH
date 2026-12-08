@@ -31,6 +31,7 @@ import {
 interface CardVisionPanelProps {
   aiStatus: AiStatusInfo | null;
   aiLoading: boolean;
+  pendingAiCount?: number;
   aiError: string | null;
   aiQuality: 'ultra' | 'fast';
   setAiQuality: (q: 'ultra' | 'fast') => void;
@@ -85,6 +86,7 @@ const SUITS: Array<{ suit: 'S' | 'C' | 'D' | 'H'; symbol: string; color: 'black'
 export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
   aiStatus,
   aiLoading,
+  pendingAiCount = 0,
   aiError,
   aiQuality,
   setAiQuality,
@@ -118,12 +120,21 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
   const [editSuit, setEditSuit] = useState<'S' | 'C' | 'D' | 'H'>('H');
   const [copiedCmd, setCopiedCmd] = useState<boolean>(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const galleryScrollRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     setSelectedFrameIdx(null);
     setSelectedFilmstripIdx(null);
     setIsEditingCard(false);
   }, [selectedRoundItemId]);
+
+  // Tự động cuộn lưới ảnh xuống lá mới nhất mỗi khi chụp thêm
+  useEffect(() => {
+    const el = galleryScrollRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [roundItems.length]);
 
   const effectiveFrameIdx =
     selectedFrameIdx !== null && selectedFrameIdx < activeSnapshotFrames.length
@@ -204,6 +215,11 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
                 <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/40 text-amber-300 text-[10px] font-mono font-bold">
                   <AlertTriangle className="w-3 h-3" />
                   Chưa nạp AI
+                </span>
+              )}
+              {pendingAiCount > 0 && (
+                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-cyan-500/20 border border-cyan-400/50 text-cyan-200 text-[10px] font-mono font-bold animate-pulse">
+                  ⏳ Đang đọc {pendingAiCount}
                 </span>
               )}
             </div>
@@ -301,9 +317,165 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
       )}
 
       {/* Main Content Area */}
-      <div className="p-3 flex-1 flex flex-col gap-2.5 overflow-y-auto">
-        {/* 1. Zoomed ROI Snapshot Stage with Bounding Boxes */}
-        <div className="relative rounded-xl overflow-hidden bg-slate-950 border border-white/10 aspect-[16/10] flex items-center justify-center">
+      <div className="p-2.5 flex-1 flex flex-col gap-2 overflow-y-auto">
+        {/* 1. DANH SÁCH ĐẦY ĐỦ 100% ẢNH ĐÃ CHỤP THEO THỨ TỰ (#1, #2, #3...) — ĐƯA LÊN NGAY ĐẦU KHÔNG CẦN CUỘN! */}
+        <div className="rounded-xl bg-slate-900/95 border border-indigo-500/35 p-2 space-y-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <span className="text-[11px] font-black text-indigo-300 uppercase tracking-wide">
+                Ảnh Đã Chụp Theo Thứ Tự
+              </span>
+              <span className="px-1.5 py-0.2 rounded-full bg-indigo-500/25 text-indigo-100 font-mono text-[10px] font-black">
+                {roundItems.length} ảnh
+              </span>
+              {roundItems.some((it) => it.status === 'unrecognized') && (
+                <span className="px-1.5 py-0.2 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40 font-mono text-[9px] font-bold">
+                  {roundItems.filter((it) => it.status === 'unrecognized').length} trống
+                </span>
+              )}
+            </div>
+
+            <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={autoSendToApp}
+                onChange={(e) => setAutoSendToApp(e.target.checked)}
+                className="rounded border-emerald-500/50 bg-slate-800 text-emerald-500 focus:ring-emerald-500"
+              />
+              <span className="text-[10px] font-bold text-emerald-300">
+                ⚡ Tự gửi App
+              </span>
+            </label>
+          </div>
+
+          {/* Lưới ảnh rõ mặt bài #1, #2, #3... (thấy ngay tới 12–15 lá cùng lúc, tự cuộn theo lá mới nhất!) */}
+          <div
+            ref={galleryScrollRef}
+            className="grid grid-cols-4 sm:grid-cols-5 gap-1.5 max-h-56 overflow-y-auto p-1.5 rounded-lg bg-slate-950/90 border border-white/10"
+          >
+            {roundItems.map((item, idx) => {
+              const isSelected = item.id === selectedRoundItem?.id;
+              const thumbSrc = item.snapshotFrames[item.bestFrameIndex] || item.snapshotFrames[0] || null;
+              const isEmpty = item.status === 'unrecognized';
+              const isScan = item.status === 'scanning';
+              return (
+                <div
+                  key={item.id}
+                  onClick={() => {
+                    setSelectedFrameIdx(null);
+                    setSelectedFilmstripIdx(null);
+                    setIsEditingCard(false);
+                    onSelectRoundItem(item);
+                  }}
+                  className={`relative rounded-lg overflow-hidden border cursor-pointer transition-all flex flex-col ${
+                    isSelected
+                      ? 'border-indigo-400 ring-2 ring-indigo-400/70 bg-indigo-950/40'
+                      : isEmpty
+                        ? 'border-amber-500/70 border-dashed bg-amber-950/25 hover:border-amber-400'
+                        : isScan
+                          ? 'border-cyan-400/70 bg-cyan-950/25 animate-pulse'
+                          : 'border-white/15 bg-slate-900 hover:border-white/40'
+                  }`}
+                  title={`#${idx + 1}: ${isEmpty ? 'Trống (AI chưa đọc ra — bấm để soi hoặc chọn số)' : item.vietnameseName}`}
+                >
+                  <div className="relative w-full h-14 bg-black flex items-center justify-center overflow-hidden">
+                    {thumbSrc ? (
+                      <img src={thumbSrc} alt={`#${idx + 1}`} className="w-full h-full object-cover" />
+                    ) : (
+                      <span className="text-lg font-black text-amber-300">
+                        {item.status === 'hidden' ? '?' : '—'}
+                      </span>
+                    )}
+                    <span className="absolute top-0.5 left-0.5 px-1 rounded bg-black/85 text-[9px] font-mono font-black text-white">
+                      #{idx + 1}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onRemoveRoundItem(item.id);
+                      }}
+                      className="absolute top-0.5 right-0.5 w-4 h-4 rounded bg-black/75 hover:bg-red-600 text-slate-300 hover:text-white flex items-center justify-center transition-colors"
+                      title="Xóa ảnh này"
+                    >
+                      <X className="w-2.5 h-2.5" />
+                    </button>
+                  </div>
+
+                  <div className={`px-1 py-0.5 text-center font-mono text-xs font-black truncate ${
+                    isEmpty
+                      ? 'bg-amber-500/25 text-amber-300'
+                      : isScan
+                        ? 'bg-cyan-500/25 text-cyan-200'
+                        : 'bg-slate-950'
+                  }`}>
+                    {isScan ? (
+                      <span className="text-[9px]">⏳ Đọc...</span>
+                    ) : isEmpty ? (
+                      <span className="text-[10px]">Trống</span>
+                    ) : (
+                      <span
+                        className={
+                          item.suitColor === 'red'
+                            ? 'text-rose-400'
+                            : item.suitColor === 'hidden'
+                              ? 'text-amber-300'
+                              : 'text-white'
+                        }
+                      >
+                        {item.displayShort}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+
+            {/* Ô chờ lá tiếp theo */}
+            <div className="rounded-lg border border-dashed border-emerald-500/40 bg-emerald-950/15 flex flex-col items-center justify-center min-h-[76px] text-emerald-400/80 text-[10px] font-mono p-1 text-center">
+              <span>🎯</span>
+              <span>#{roundItems.length + 1}</span>
+            </div>
+          </div>
+
+          {/* 3 nút thao tác ván ngay dưới lưới ảnh */}
+          <div className="grid grid-cols-3 gap-1.5">
+            <button
+              type="button"
+              onClick={onAddHiddenCard}
+              className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-amber-600/25 text-amber-300 border border-amber-500/30 text-[11px] font-bold flex items-center justify-center gap-1 transition-all active:scale-95"
+              title="Thêm 1 lá bài úp/ẩn (giá trị 0) và bắn về App"
+            >
+              <HelpCircle className="w-3.5 h-3.5" />
+              <span>Bài ẩn (0)</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onResendAllToApp}
+              disabled={roundItems.length === 0}
+              className="px-2 py-1 rounded-lg bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 disabled:opacity-40 text-white text-[11px] font-black flex items-center justify-center gap-1 shadow shadow-emerald-600/25 transition-all active:scale-95"
+              title="Xóa cũ và gửi đồng bộ toàn bộ danh sách bài này sang App Nhập"
+            >
+              <Send className="w-3.5 h-3.5" />
+              <span>Gửi toàn bộ</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onClearRound}
+              disabled={roundItems.length === 0}
+              className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-red-600/30 disabled:opacity-40 text-slate-300 hover:text-red-300 border border-white/10 text-[11px] font-bold flex items-center justify-center gap-1 transition-all active:scale-95"
+              title="Xóa toàn bộ bài & ảnh đã chụp trong ván này khỏi RAM"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>Ván mới</span>
+            </button>
+          </div>
+        </div>
+
+        {/* 2. Khung Phóng To Chi Tiết Ảnh Đang Chọn (gọn đẹp để cùng nằm gọn 1 màn hình với danh sách ở trên) */}
+        <div className="relative rounded-xl overflow-hidden bg-slate-950 border border-white/10 aspect-[16/9] max-h-[245px] flex items-center justify-center">
           {currentImgSrc ? (
             <>
               <img
@@ -458,12 +630,12 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
             </div>
           )}
 
-          {/* Scanning Spinner Overlay */}
-          {aiLoading && (
-            <div className="absolute inset-0 bg-slate-950/65 backdrop-blur-[2px] flex flex-col items-center justify-center gap-2 z-20">
-              <div className="w-9 h-9 rounded-full border-2 border-emerald-400/30 border-t-emerald-400 animate-spin" />
+          {/* Scanning Spinner Overlay (chỉ hiện khi ĐÚNG ảnh đang xem đang chờ AI đọc) */}
+          {(selectedRoundItem?.status === 'scanning' || (aiLoading && !selectedRoundItem)) && (
+            <div className="absolute inset-0 bg-slate-950/60 backdrop-blur-[2px] flex flex-col items-center justify-center gap-2 z-20">
+              <div className="w-8 h-8 rounded-full border-2 border-emerald-400/30 border-t-emerald-400 animate-spin" />
               <div className="px-3 py-1 rounded-full bg-slate-900/95 border border-emerald-500/40 text-emerald-300 text-xs font-bold font-mono">
-                Đang chạy {aiQuality === 'ultra' ? '3 AI đồng thuận...' : '2 AI tốc độ cao...'}
+                Đang quét 360° ({aiQuality === 'ultra' ? 'AI Thông minh' : '2 AI Siêu tốc'})...
               </div>
             </div>
           )}
@@ -789,156 +961,6 @@ export const CardVisionPanel: React.FC<CardVisionPanelProps> = ({
             )}
           </div>
         )}
-
-        {/* 4. Danh Sách ĐẦY ĐỦ 100% Ảnh Đã Chụp Theo Thứ Tự (#1, #2, #3... — Kể cả ô Trống chưa đọc ra!) */}
-        <div className="rounded-xl bg-slate-900/90 border border-indigo-500/30 p-2.5 space-y-2 mt-auto">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5">
-              <span className="text-[11px] font-black text-indigo-300 uppercase tracking-wide">
-                Ảnh Đã Chụp Theo Thứ Tự
-              </span>
-              <span className="px-1.5 py-0.2 rounded-full bg-indigo-500/20 text-indigo-200 font-mono text-[10px] font-bold">
-                {roundItems.length} ảnh
-              </span>
-            </div>
-
-            <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={autoSendToApp}
-                onChange={(e) => setAutoSendToApp(e.target.checked)}
-                className="rounded border-emerald-500/50 bg-slate-800 text-emerald-500 focus:ring-emerald-500"
-              />
-              <span className="text-[10px] font-bold text-emerald-300">
-                ⚡ Tự gửi App
-              </span>
-            </label>
-          </div>
-
-          {/* Lưới Thẻ Ảnh Theo Đúng Thứ Tự #1, #2, #3... (kèm ảnh thumbnail cho từng lá, ô chưa đọc ra để trống viền vàng!) */}
-          <div className="grid grid-cols-4 sm:grid-cols-5 gap-1.5 max-h-44 overflow-y-auto p-1.5 rounded-lg bg-slate-950/80 border border-white/5">
-            {roundItems.map((item, idx) => {
-              const isSelected = item.id === selectedRoundItem?.id;
-              const thumbSrc = item.snapshotFrames[item.bestFrameIndex] || item.snapshotFrames[0] || null;
-              const isEmpty = item.status === 'unrecognized';
-              const isScan = item.status === 'scanning';
-              return (
-                <div
-                  key={item.id}
-                  onClick={() => {
-                    setSelectedFrameIdx(null);
-                    setSelectedFilmstripIdx(null);
-                    setIsEditingCard(false);
-                    onSelectRoundItem(item);
-                  }}
-                  className={`relative rounded-lg overflow-hidden border cursor-pointer transition-all flex flex-col ${
-                    isSelected
-                      ? 'border-indigo-400 ring-2 ring-indigo-400/60 bg-indigo-950/40'
-                      : isEmpty
-                        ? 'border-amber-500/60 border-dashed bg-amber-950/20 hover:border-amber-400'
-                        : isScan
-                          ? 'border-cyan-400/60 bg-cyan-950/20 animate-pulse'
-                          : 'border-white/15 bg-slate-900 hover:border-white/35'
-                  }`}
-                  title={`#${idx + 1}: ${isEmpty ? 'Trống (AI chưa đọc ra — bấm để soi hoặc chọn số)' : item.vietnameseName}`}
-                >
-                  {/* Thumbnail ảnh vừa chụp */}
-                  <div className="relative w-full h-12 bg-black flex items-center justify-center overflow-hidden">
-                    {thumbSrc ? (
-                      <img src={thumbSrc} alt={`#${idx + 1}`} className="w-full h-full object-cover" />
-                    ) : (
-                      <span className="text-lg font-black text-amber-300">
-                        {item.status === 'hidden' ? '?' : '—'}
-                      </span>
-                    )}
-                    <span className="absolute top-0.5 left-0.5 px-1 rounded bg-black/80 text-[9px] font-mono font-bold text-slate-200">
-                      #{idx + 1}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onRemoveRoundItem(item.id);
-                      }}
-                      className="absolute top-0.5 right-0.5 w-4 h-4 rounded bg-black/75 hover:bg-red-600 text-slate-300 hover:text-white flex items-center justify-center transition-colors"
-                      title="Xóa ảnh này"
-                    >
-                      <X className="w-2.5 h-2.5" />
-                    </button>
-                  </div>
-
-                  {/* Nhãn kết quả hoặc ô Trống */}
-                  <div className={`px-1 py-0.5 text-center font-mono text-[11px] font-black truncate ${
-                    isEmpty
-                      ? 'bg-amber-500/20 text-amber-300'
-                      : isScan
-                        ? 'bg-cyan-500/20 text-cyan-300'
-                        : 'bg-slate-950/95'
-                  }`}>
-                    {isScan ? (
-                      <span className="text-[9px]">⏳ Đọc...</span>
-                    ) : isEmpty ? (
-                      <span className="text-[10px]">Trống</span>
-                    ) : (
-                      <span
-                        className={
-                          item.suitColor === 'red'
-                            ? 'text-rose-400'
-                            : item.suitColor === 'hidden'
-                              ? 'text-amber-300'
-                              : 'text-white'
-                        }
-                      >
-                        {item.displayShort}
-                      </span>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
-
-            {/* Ô chờ lá tiếp theo */}
-            <div className="rounded-lg border border-dashed border-emerald-500/35 bg-emerald-950/10 flex flex-col items-center justify-center min-h-[68px] text-emerald-400/70 text-[10px] font-mono p-1 text-center">
-              <span>🎯</span>
-              <span>#{roundItems.length + 1}</span>
-            </div>
-          </div>
-
-          {/* Bottom Action Controls */}
-          <div className="grid grid-cols-3 gap-1.5 pt-0.5">
-            <button
-              type="button"
-              onClick={onAddHiddenCard}
-              className="px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-amber-600/25 text-amber-300 border border-amber-500/30 text-[11px] font-bold flex items-center justify-center gap-1 transition-all active:scale-95"
-              title="Thêm 1 lá bài úp/ẩn (giá trị 0) và bắn về App"
-            >
-              <HelpCircle className="w-3.5 h-3.5" />
-              <span>Bài ẩn (0)</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={onResendAllToApp}
-              disabled={roundItems.length === 0}
-              className="px-2 py-1.5 rounded-lg bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 disabled:opacity-40 text-white text-[11px] font-black flex items-center justify-center gap-1 shadow shadow-emerald-600/25 transition-all active:scale-95"
-              title="Xóa cũ và gửi đồng bộ toàn bộ danh sách bài này sang App Nhập"
-            >
-              <Send className="w-3.5 h-3.5" />
-              <span>Gửi toàn bộ</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={onClearRound}
-              disabled={roundItems.length === 0}
-              className="px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-red-600/30 disabled:opacity-40 text-slate-300 hover:text-red-300 border border-white/10 text-[11px] font-bold flex items-center justify-center gap-1 transition-all active:scale-95"
-              title="Xóa toàn bộ bài đã bắt trong ván này"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-              <span>Ván mới</span>
-            </button>
-          </div>
-        </div>
       </div>
     </div>
   );

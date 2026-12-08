@@ -81,7 +81,8 @@ export const App: React.FC = () => {
 
   const [sniperEnabled, setSniperEnabled] = useState<boolean>(true);
   const [aiStatus, setAiStatus] = useState<AiStatusInfo | null>(null);
-  const [aiLoading, setAiLoading] = useState<boolean>(false);
+  const [pendingAiCount, setPendingAiCount] = useState<number>(0);
+  const aiLoading = pendingAiCount > 0;
   const [aiError, setAiError] = useState<string | null>(null);
   const [aiQuality, setAiQuality] = useState<'ultra' | 'fast'>(() => {
     try {
@@ -114,9 +115,13 @@ export const App: React.FC = () => {
   const [activeAiResult, setActiveAiResult] = useState<AiDetectResponse | null>(null);
   const [roundItems, setRoundItems] = useState<AiRoundItem[]>([]);
   const [selectedRoundItemId, setSelectedRoundItemId] = useState<string | null>(null);
+  const selectedRoundItemIdRef = useRef<string | null>(null);
+  selectedRoundItemIdRef.current = selectedRoundItemId;
+  const aiRoundEpochRef = useRef<number>(0);
 
   // Dọn sạch 100% ảnh đã chụp & kết quả AI khỏi RAM (gọi khi bấm Xong Phiên / Ván mới / Thoát AI)
   const clearAllAiSnapshots = useCallback(() => {
+    aiRoundEpochRef.current += 1;
     setActiveSnapshotFrames([]);
     setActiveTimestamps([]);
     setActiveFilmstrip([]);
@@ -125,6 +130,7 @@ export const App: React.FC = () => {
     setAiError(null);
     setRoundItems([]);
     setSelectedRoundItemId(null);
+    selectedRoundItemIdRef.current = null;
   }, []);
 
   const handleLockAiLab = useCallback(() => {
@@ -282,6 +288,8 @@ export const App: React.FC = () => {
         .reverse();
       return [...compacted, placeholderItem];
     });
+    const captureEpoch = aiRoundEpochRef.current;
+    selectedRoundItemIdRef.current = itemId;
     setSelectedRoundItemId(itemId);
     setActiveSnapshotFrames(payload.frames);
     setActiveTimestamps(payload.timestamps);
@@ -289,7 +297,7 @@ export const App: React.FC = () => {
     setActiveCaptureMeta(captureMeta);
     setActiveAiResult(null);
     setAiError(null);
-    setAiLoading(true);
+    setPendingAiCount((c) => c + 1);
 
     try {
       const res = await fetch('/api/ai/detect-cards', {
@@ -312,11 +320,14 @@ export const App: React.FC = () => {
         handleLockAiLab();
         return;
       }
+      if (aiRoundEpochRef.current !== captureEpoch) return;
 
       const data: AiDetectResponse = await res.json();
       if (!res.ok || !data.ok) {
-        setAiError(data.error || 'Không thể nhận diện lá bài lúc này.');
-        setActiveAiResult(null);
+        if (selectedRoundItemIdRef.current === itemId) {
+          setAiError(data.error || 'Không thể nhận diện lá bài lúc này.');
+          setActiveAiResult(null);
+        }
         setRoundItems((prev) =>
           prev.map((it) =>
             it.id === itemId
@@ -334,25 +345,18 @@ export const App: React.FC = () => {
         return;
       }
 
-      setActiveAiResult(data);
+      if (selectedRoundItemIdRef.current === itemId) {
+        setActiveAiResult(data);
+      }
       const primary = data.primaryCard;
       if (primary) {
         const shouldSend = autoSendToApp && !!socket;
-        if (shouldSend && socket) {
-          const targetRoom = currentRoomIdRef.current || user?.id || '';
-          socket.emit('live_remote_card', {
-            cardValue: primary.remoteCardValue,
-            action: 'ADD',
-            roomId: targetRoom,
-            source: 'WEB'
-          });
-        }
-        setRoundItems((prev) =>
-          prev.map((it) =>
+        setRoundItems((prev) => {
+          const updated = prev.map((it) =>
             it.id === itemId
               ? {
                   ...it,
-                  status: 'detected',
+                  status: 'detected' as const,
                   code: primary.code,
                   displayShort: primary.displayShort,
                   vietnameseName: primary.vietnameseName,
@@ -366,8 +370,12 @@ export const App: React.FC = () => {
                   result: data
                 }
               : it
-          )
-        );
+          );
+          if (shouldSend) {
+            emitSyncRoundToApp(updated);
+          }
+          return updated;
+        });
       } else {
         // Không nhận diện được -> GIỮ NGUYÊN vị trí theo đúng thứ tự + ảnh chụp + gắn trạng thái Trống để user xem/điền tay hoặc chọn khung khác đọc lại
         setRoundItems((prev) =>
@@ -394,7 +402,10 @@ export const App: React.FC = () => {
       }
       fetchAiStatus(false);
     } catch (err: any) {
-      setAiError(err?.message || 'Lỗi kết nối AI tới Server.');
+      if (aiRoundEpochRef.current !== captureEpoch) return;
+      if (selectedRoundItemIdRef.current === itemId) {
+        setAiError(err?.message || 'Lỗi kết nối AI tới Server.');
+      }
       setRoundItems((prev) =>
         prev.map((it) =>
           it.id === itemId
@@ -409,16 +420,17 @@ export const App: React.FC = () => {
         )
       );
     } finally {
-      setAiLoading(false);
+      setPendingAiCount((c) => Math.max(0, c - 1));
     }
-  }, [token, aiLabToken, splitLayout, aiQuality, aiStatus?.loadedModels?.length, autoSendToApp, socket, user?.id, fetchAiStatus, handleLockAiLab]);
+  }, [token, aiLabToken, splitLayout, aiQuality, aiStatus?.loadedModels?.length, autoSendToApp, socket, emitSyncRoundToApp, fetchAiStatus, handleLockAiLab]);
 
-  // Gửi riêng 1 khung ảnh từ dải 6 khung thời gian cho 3 AI đọc lại và cập nhật đúng vị trí #N hiện tại
+  // Gửi riêng 1 khung ảnh từ dải 6 khung thời gian cho AI đọc lại và cập nhật đúng vị trí #N hiện tại
   const handleRedetectFrame = useCallback(async (frameSrc: string, targetItemId?: string) => {
     if (!token || !aiLabToken || !frameSrc) return;
-    const activeId = targetItemId || selectedRoundItemId;
+    const activeId = targetItemId || selectedRoundItemIdRef.current;
+    const captureEpoch = aiRoundEpochRef.current;
     setAiError(null);
-    setAiLoading(true);
+    setPendingAiCount((c) => c + 1);
     setActiveSnapshotFrames([frameSrc]);
     setActiveTimestamps([0]);
     if (activeId) {
@@ -452,11 +464,14 @@ export const App: React.FC = () => {
         handleLockAiLab();
         return;
       }
+      if (aiRoundEpochRef.current !== captureEpoch) return;
 
       const data: AiDetectResponse = await res.json();
       if (!res.ok || !data.ok) {
-        setAiError(data.error || 'Không thể nhận diện khung ảnh này.');
-        setActiveAiResult(null);
+        if (!activeId || selectedRoundItemIdRef.current === activeId) {
+          setAiError(data.error || 'Không thể nhận diện khung ảnh này.');
+          setActiveAiResult(null);
+        }
         if (activeId) {
           setRoundItems((prev) =>
             prev.map((it) =>
@@ -469,7 +484,9 @@ export const App: React.FC = () => {
         return;
       }
 
-      setActiveAiResult(data);
+      if (!activeId || selectedRoundItemIdRef.current === activeId) {
+        setActiveAiResult(data);
+      }
       const primary = data.primaryCard;
       if (activeId) {
         setRoundItems((prev) => {
@@ -518,7 +535,10 @@ export const App: React.FC = () => {
         });
       }
     } catch (err: any) {
-      setAiError(err?.message || 'Lỗi kết nối AI khi đọc lại khung.');
+      if (aiRoundEpochRef.current !== captureEpoch) return;
+      if (!activeId || selectedRoundItemIdRef.current === activeId) {
+        setAiError(err?.message || 'Lỗi kết nối AI khi đọc lại khung.');
+      }
       if (activeId) {
         setRoundItems((prev) =>
           prev.map((it) =>
@@ -529,9 +549,9 @@ export const App: React.FC = () => {
         );
       }
     } finally {
-      setAiLoading(false);
+      setPendingAiCount((c) => Math.max(0, c - 1));
     }
-  }, [token, aiLabToken, selectedRoundItemId, aiQuality, autoSendToApp, emitSyncRoundToApp, handleLockAiLab]);
+  }, [token, aiLabToken, aiQuality, autoSendToApp, emitSyncRoundToApp, handleLockAiLab]);
 
   const handleSelectRoundItem = useCallback((item: AiRoundItem) => {
     setSelectedRoundItemId(item.id);
@@ -1157,6 +1177,7 @@ export const App: React.FC = () => {
                   <CardVisionPanel
                     aiStatus={aiStatus}
                     aiLoading={aiLoading}
+                    pendingAiCount={pendingAiCount}
                     aiError={aiError}
                     aiQuality={aiQuality}
                     setAiQuality={handleSetAiQuality}

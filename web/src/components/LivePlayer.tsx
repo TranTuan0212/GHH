@@ -593,6 +593,52 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
       const dispW = rot % 180 === 0 ? vw : vh;
       const dispH = rot % 180 === 0 ? vh : vw;
 
+      // Fast-path cho Sniper ROI khi không xoay/lật: cắt trực tiếp từ video/bitmap (KHÔNG cấp phát canvas 1080p thừa!)
+      if (mode === 'sniper' && rot === 0 && !isFlippedRef.current) {
+        const container = videoContainerRef.current;
+        const rect = container?.getBoundingClientRect();
+        let normX = 0.5;
+        let normY = 0.5;
+        let natBoxW = Math.min(vw, Math.max(220, Math.round(vw * 0.28)));
+        let natBoxH = natBoxW;
+
+        if (rect && rect.width > 0 && rect.height > 0) {
+          const containerRatio = rect.width / rect.height;
+          const videoRatio = vw / vh;
+          let actualRenderW = rect.width;
+          let actualRenderH = rect.height;
+          if (videoRatio > containerRatio) {
+            actualRenderH = rect.width / videoRatio;
+          } else {
+            actualRenderW = rect.height * videoRatio;
+          }
+          const offsetX = (rect.width - actualRenderW) / 2;
+          const offsetY = (rect.height - actualRenderH) / 2;
+          const cx = cursorInContainer ? cursorInContainer.x : rect.width / 2;
+          const cy = cursorInContainer ? cursorInContainer.y : rect.height / 2;
+          normX = Math.max(0.02, Math.min(0.98, (cx - offsetX) / Math.max(1, actualRenderW)));
+          normY = Math.max(0.02, Math.min(0.98, (cy - offsetY) / Math.max(1, actualRenderH)));
+
+          const boxW = sniperBoxWidthRef.current;
+          const boxH = sniperBoxHeightRef.current;
+          natBoxW = Math.max(120, Math.min(vw, Math.round((boxW / Math.max(1, actualRenderW)) * vw)));
+          natBoxH = Math.max(120, Math.min(vh, Math.round((boxH / Math.max(1, actualRenderH)) * vh)));
+        }
+
+        const sx = Math.max(0, Math.min(vw - natBoxW, Math.round(normX * vw - natBoxW / 2)));
+        const sy = Math.max(0, Math.min(vh - natBoxH, Math.round(normY * vh - natBoxH / 2)));
+        const sw = Math.min(natBoxW, vw - sx);
+        const sh = Math.min(natBoxH, vh - sy);
+
+        const roiCanvas = document.createElement('canvas');
+        roiCanvas.width = sw;
+        roiCanvas.height = sh;
+        const rctx = roiCanvas.getContext('2d');
+        if (!rctx) return null;
+        rctx.drawImage(src, sx, sy, sw, sh, 0, 0, sw, sh);
+        return { canvas: roiCanvas, cropW: sw, cropH: sh };
+      }
+
       const fullCanvas = document.createElement('canvas');
       fullCanvas.width = dispW;
       fullCanvas.height = dispH;
@@ -735,7 +781,7 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
       const cb = onAiCaptureRef.current;
       if (!cb) return;
       const now = Date.now();
-      if (isCapturingAiRef.current || now - lastCaptureAtRef.current < 180) return;
+      if (isCapturingAiRef.current || now - lastCaptureAtRef.current < 120) return;
 
       const usingWebRtc =
         isLiveRef.current && hasLiveFrameRef.current && liveVideoRef.current && liveVideoRef.current.videoWidth > 0;
@@ -789,20 +835,11 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
           const ring = rollingFramesRef.current;
           if (ring.length > 0) {
             const targetWall = clickWall - reactMs;
-            // Tìm frame gần mốc mắt nhìn nhất (targetWall = clickWall - 180ms)
-            let anchorIdx = ring.length - 1;
-            let bestDist = Infinity;
+            // Giới hạn lùi tối đa quanh mốc bù trễ (-reactMs - 100ms) để không lấy nhầm khung bàn trống quá cũ!
+            const earliestWall = targetWall - (radius >= 10 ? 180 : 100);
             for (let i = 0; i < ring.length; i++) {
-              const d = Math.abs(ring[i].wallTime - targetWall);
-              if (d < bestDist) {
-                bestDist = d;
-                anchorIdx = i;
-              }
-            }
-            const winBack = Math.max(radius, 6);
-            const startIdx = Math.max(0, anchorIdx - winBack);
-            for (let i = startIdx; i < ring.length; i++) {
               const entry = ring[i];
+              if (entry.wallTime < earliestWall) continue;
               // Dùng đúng tọa độ chuột lúc frame đó hiển thị (hoặc tọa độ ghim nếu đang Ghim ROI)
               const frameCursor = isRoiPinnedRef.current
                 ? cursorPos
@@ -810,7 +847,7 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
               const cap = captureFrameCanvasFromSource(entry.bitmap, entry.vw, entry.vh, mode, frameCursor);
               if (cap) {
                 const m = measureCanvasSharpness(cap.canvas);
-                const tsMs = Math.round(entry.wallTime - clickWall); // âm, vd -220ms, -180ms, -60ms
+                const tsMs = Math.round(entry.wallTime - clickWall);
                 candidates.push({
                   canvas: cap.canvas,
                   offsetIdx: i - ring.length,
@@ -824,19 +861,19 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
             }
           }
 
-          // Luôn kèm frame ngay lúc click (T = 0ms)
+          // Luôn kèm frame ngay lúc click (T = 0ms) — BẮT BUỘC ưu tiên giữ đúng lá bài bạn vừa bấm!
           const c0 = captureFrameCanvasFromSource(activeVid, activeVid.videoWidth, activeVid.videoHeight, mode, cursorPos);
           if (c0) {
             const m0 = measureCanvasSharpness(c0.canvas);
             candidates.push({ canvas: c0.canvas, offsetIdx: 0, tsMs: 0, sharpness: m0.score, hash: m0.hash, cropW: c0.cropW, cropH: c0.cropH });
           }
 
-          // Đón xuôi tự nhiên thêm vài frame kế tiếp (tối đa 220ms để cực nhạy, không làm chậm tay bấm liên tiếp!)
-          const forwardCount = radius >= 10 ? 6 : (radius > 0 ? 4 : 0);
+          // Đón xuôi cực nhanh thêm tối đa 2 khung (~95ms) để bắt lá tiếp theo mà không gây trễ tay bấm liên tiếp!
+          const forwardCount = radius > 0 ? 2 : 0;
           const forwardStart = Date.now();
           for (let k = 1; k <= forwardCount; k++) {
-            if (Date.now() - forwardStart > 220 || activeVid.paused) break;
-            await waitNextPlayedVideoFrame(activeVid, 70);
+            if (Date.now() - forwardStart > 95 || activeVid.paused) break;
+            await waitNextPlayedVideoFrame(activeVid, 48);
             if (activeVid.videoWidth === 0) break;
             const liveCur = isRoiPinnedRef.current ? cursorPos : (sniperCursorRef.current || cursorPos);
             const cap = captureFrameCanvasFromSource(activeVid, activeVid.videoWidth, activeVid.videoHeight, mode, liveCur);
@@ -914,37 +951,60 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
 
         if (candidates.length === 0) return;
 
-        // 🏆 Lọc Top 3 frame ĐỈNH NÉT NHẤT (ưu tiên mặt bài sáng rõ, loại trùng, trải rộng thời gian!)
+        // 🏆 Lọc Top 3 frame thông minh:
+        // - LUÔN KHÓA đúng khung ngay lúc bạn click (T=0ms / gần nhất ±60ms) làm KHUNG CHÍNH (index 1) -> không bao giờ bị khung bàn trống quá khứ đẩy mất lá bài vừa bấm!
+        // - Kèm 1 khung nét nhất quanh mốc bù trễ phản xạ (-reactMs) ở index 0 để cứu bài bay nhanh!
+        // - Kèm 1 khung nét nhất còn lại ở index 2!
         const scannedCount = candidates.length;
         let selected: ScannedCandidate[];
         if (candidates.length <= 3) {
           selected = [...candidates];
         } else {
-          const sorted = [...candidates].sort((a, b) => b.sharpness - a.sharpness);
-          const picked: ScannedCandidate[] = [];
-          for (const cand of sorted) {
-            const isDupImg = picked.some((p) => hashDiffMean(p.hash, cand.hash) < 1.2);
-            const tooClose = picked.some((p) => Math.abs(p.offsetIdx - cand.offsetIdx) < 2);
-            if (!isDupImg && !tooClose) {
-              picked.push(cand);
-              if (picked.length >= 3) break;
+          const nearClick = candidates.filter((c) => c.tsMs >= -65 && c.tsMs <= 65);
+          const clickAnchor =
+            (nearClick.length > 0
+              ? [...nearClick].sort((a, b) => b.sharpness - a.sharpness)[0]
+              : candidates.find((c) => c.offsetIdx === 0)) || candidates[candidates.length - 1];
+
+          const sortedAll = [...candidates].sort((a, b) => b.sharpness - a.sharpness);
+          let pastPick: ScannedCandidate | null = null;
+          if (reactMs > 0) {
+            const nearReact = candidates.filter(
+              (c) => c !== clickAnchor && c.tsMs <= -Math.max(40, reactMs - 100) && c.tsMs >= -(reactMs + 110)
+            );
+            if (nearReact.length > 0) {
+              pastPick = [...nearReact].sort((a, b) => b.sharpness - a.sharpness)[0];
             }
           }
-          if (picked.length < 3) {
-            for (const cand of sorted) {
-              if (picked.includes(cand)) continue;
-              const isDupImg = picked.some((p) => hashDiffMean(p.hash, cand.hash) < 0.6);
-              if (!isDupImg) {
-                picked.push(cand);
-                if (picked.length >= 3) break;
-              }
-            }
+          if (!pastPick) {
+            pastPick =
+              sortedAll.find((c) => c !== clickAnchor && hashDiffMean(c.hash, clickAnchor.hash) >= 0.8) ||
+              sortedAll.find((c) => c !== clickAnchor) ||
+              null;
           }
-          if (picked.length === 0) picked.push(sorted[0]);
-          selected = picked.sort((a, b) => a.offsetIdx - b.offsetIdx);
+
+          const altPick =
+            sortedAll.find(
+              (c) =>
+                c !== clickAnchor &&
+                c !== pastPick &&
+                hashDiffMean(c.hash, clickAnchor.hash) >= 0.8 &&
+                (!pastPick || hashDiffMean(c.hash, pastPick.hash) >= 0.8)
+            ) ||
+            sortedAll.find((c) => c !== clickAnchor && c !== pastPick) ||
+            null;
+
+          // Đặt đúng khung clickAnchor vào giữa (index 1 = centerIdx trên backend!) để AI đọc chính nó đầu tiên!
+          if (pastPick && altPick) {
+            selected = [pastPick, clickAnchor, altPick];
+          } else if (pastPick) {
+            selected = [clickAnchor, pastPick];
+          } else {
+            selected = [clickAnchor];
+          }
         }
 
-        // 🎞️ Tạo dải tối đa 6 khung thời gian trải đều từ quá khứ (-250ms) -> hiện tại (+50ms) để user soi & bấm "Đọc lại khung này"
+        // 🎞️ Tạo dải tối đa 6 khung thời gian trải đều (KHÔNG chạy sharpen JS trên 6 ảnh phụ để bấm liên tiếp mượt tuyệt đối!)
         const chronoAll = [...candidates].sort((a, b) => a.offsetIdx - b.offsetIdx);
         const filmstripPicks: ScannedCandidate[] = [];
         if (chronoAll.length <= 6) {
@@ -957,7 +1017,7 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
           }
         }
         const filmstrip: AiFilmstripFrame[] = filmstripPicks.map((item) => {
-          const maxF = 420;
+          const maxF = 360;
           const sc = Math.min(1, maxF / Math.max(item.canvas.width, item.canvas.height));
           const fc = document.createElement('canvas');
           fc.width = Math.max(64, Math.round(item.canvas.width * sc));
@@ -965,12 +1025,9 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
           const fctx = fc.getContext('2d');
           if (fctx) {
             fctx.drawImage(item.canvas, 0, 0, fc.width, fc.height);
-            if (isSharpBoostRef.current && mode === 'sniper') {
-              enhanceCanvasForDisplayAndAi(fc);
-            }
           }
           return {
-            src: fc.toDataURL('image/jpeg', 0.88),
+            src: fc.toDataURL('image/jpeg', 0.84),
             tsMs: item.tsMs,
             sharpness: item.sharpness
           };
@@ -4882,18 +4939,18 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
 
                 <button
                   type="button"
-                  disabled={aiBusy || isScanningBurst}
+                  disabled={isScanningBurst}
                   onClick={() => triggerAiCapture('sniper', isRoiPinned ? pinnedRoiPosRef.current : sniperCursorRef.current)}
                   className="px-2.5 py-1 rounded-lg bg-gradient-to-r from-cyan-600 to-indigo-600 hover:from-cyan-500 hover:to-indigo-500 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1 shadow transition-all active:scale-95"
-                  title="Chụp khung ROI hiện tại (Phím tắt: C)"
+                  title="Chụp khung ROI hiện tại — có thể bấm liên tiếp nhiều lá không cần chờ AI xong (Phím tắt: C)"
                 >
                   <Camera className="w-3.5 h-3.5" />
-                  <span>{isScanningBurst ? `Quét ±${aiBurstRadius}F...` : (aiBusy ? 'AI đang đọc...' : 'Chụp ROI (C)')}</span>
+                  <span>{isScanningBurst ? 'Đang cắt...' : (aiBusy ? 'Chụp tiếp (C)' : 'Chụp ROI (C)')}</span>
                 </button>
 
                 <button
                   type="button"
-                  disabled={aiBusy}
+                  disabled={isScanningBurst}
                   onClick={() => triggerAiCapture('full', null)}
                   className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 border border-white/10 text-[11px] font-bold flex items-center gap-1 transition-all active:scale-95"
                   title="Chụp toàn bộ màn hình video và quét nhiều lá bài cùng lúc"

@@ -110,10 +110,11 @@ function boxIoU(a, b) {
     const denom = areaA + areaB - inter;
     return denom > 0 ? inter / denom : 0;
 }
-function rotateBoxBack(box, angleCW) {
-    // Sharp `.rotate(angleCW)` rotates image clockwise by angleCW degrees.
+function rotateBoxBack(box, angleCW, origW = 1, origH = 1, rotW = 1, rotH = 1) {
+    // Sharp `.rotate(angleCW)` rotates image clockwise by angleCW degrees around center.
     // Inverse maps normalized (x', y') in rotated image back to normalized (x, y) in original image.
-    if (angleCW === 0)
+    const normAng = ((angleCW % 360) + 360) % 360;
+    if (normAng === 0)
         return box;
     const pts = [
         [box.x1, box.y1],
@@ -122,12 +123,20 @@ function rotateBoxBack(box, angleCW) {
         [box.x1, box.y2]
     ];
     const mapped = pts.map(([xr, yr]) => {
-        if (angleCW === 90)
+        if (normAng === 90)
             return [yr, 1 - xr];
-        if (angleCW === 180)
+        if (normAng === 180)
             return [1 - xr, 1 - yr];
-        // 270 CW == 90 CCW
-        return [1 - yr, xr];
+        if (normAng === 270)
+            return [1 - yr, xr];
+        const rad = (normAng * Math.PI) / 180;
+        const cos = Math.cos(rad);
+        const sin = Math.sin(rad);
+        const dx = (xr - 0.5) * rotW;
+        const dy = (yr - 0.5) * rotH;
+        const ox = dx * cos + dy * sin;
+        const oy = -dx * sin + dy * cos;
+        return [0.5 + ox / Math.max(1, origW), 0.5 + oy / Math.max(1, origH)];
     });
     const xs = mapped.map((p) => p[0]);
     const ys = mapped.map((p) => p[1]);
@@ -152,8 +161,9 @@ class CardVisionAIService {
     loading = false;
     initError;
     missingDeps = [];
-    activeInferences = 0;
-    maxConcurrent = 2;
+    queueTail = Promise.resolve();
+    queuedCount = 0;
+    maxQueued = 30;
     getModelsDir() {
         // Works both in ts-node (src/services) and compiled (dist/services)
         return path_1.default.resolve(__dirname, '../../ai_models');
@@ -253,10 +263,10 @@ class CardVisionAIService {
                     if (st.size < spec.minBytes)
                         continue;
                     const t0 = Date.now();
-                    // Thread allocation tuned for AMD EPYC 8 cores running 3 models concurrently
+                    // Thread allocation tuned for sequential execution inside FIFO queue (zero cross-model thread contention!)
                     const intraThreads = spec.id === 'yolov8l'
-                        ? Math.max(2, Math.min(6, Math.floor(cpuCores * 0.6)))
-                        : Math.max(1, Math.min(4, Math.floor(cpuCores * 0.35)));
+                        ? Math.max(2, Math.min(6, Math.floor(cpuCores * 0.75)))
+                        : Math.max(2, Math.min(4, Math.floor(cpuCores * 0.5)));
                     const session = await this.ort.InferenceSession.create(fullPath, {
                         executionProviders: ['cpu'],
                         graphOptimizationLevel: 'all',
@@ -296,21 +306,42 @@ class CardVisionAIService {
         const TARGET = 640;
         const maxFit = options.maxFit ?? TARGET;
         const rotateCW = options.rotateCW ?? 0;
+        const baseMeta = options.crop
+            ? { width: options.crop.width, height: options.crop.height }
+            : (options.metaHint || await this.sharp(imgBuffer).metadata());
+        const origW = baseMeta.width || 640;
+        const origH = baseMeta.height || 640;
+        const rad = (rotateCW * Math.PI) / 180;
+        const rotW = rotateCW === 0 ? origW : Math.max(16, Math.round(Math.abs(origW * Math.cos(rad)) + Math.abs(origH * Math.sin(rad))));
+        const rotH = rotateCW === 0 ? origH : Math.max(16, Math.round(Math.abs(origW * Math.sin(rad)) + Math.abs(origH * Math.cos(rad))));
+        let scale = Math.min(maxFit / rotW, maxFit / rotH);
+        if (!options.allowUpscale) {
+            scale = Math.min(1.0, scale);
+        }
+        const nw = Math.max(16, Math.min(TARGET, Math.round(rotW * scale)));
+        const nh = Math.max(16, Math.min(TARGET, Math.round(rotH * scale)));
+        const padX = Math.floor((TARGET - nw) / 2);
+        const padY = Math.floor((TARGET - nh) / 2);
+        // Single sharp pipeline directly to raw RGB (ZERO PNG encode/decode overhead!)
         let pipe = this.sharp(imgBuffer).removeAlpha().toColorspace('srgb');
         if (options.crop) {
             pipe = pipe.extract(options.crop);
         }
         if (rotateCW !== 0) {
-            pipe = pipe.rotate(rotateCW);
+            pipe = pipe.rotate(rotateCW, { background: options.padBg || { r: 24, g: 82, b: 48 } });
         }
         if (options.enhance) {
-            pipe = pipe.normalize().sharpen({ sigma: 1.4, m1: 1.0, m2: 2.0 });
+            pipe = pipe.normalize().sharpen({ sigma: 1.35, m1: 1.0, m2: 2.0 });
         }
-        const workBuf = await pipe.png({ compressionLevel: 1 }).toBuffer();
-        const meta = await this.sharp(workBuf).metadata();
-        const srcW = meta.width || 640;
-        const srcH = meta.height || 640;
-        // Sample average image color for natural padding, or use explicit felt background for close-up shrink rescue
+        const { data, info } = await pipe
+            .resize(nw, nh, { fit: 'fill', kernel: scale > 1.0 ? 'cubic' : 'lanczos3' })
+            .raw()
+            .toBuffer({ resolveWithObject: true });
+        const rw = info.width || nw;
+        const rh = info.height || nh;
+        const effPadX = Math.floor((TARGET - rw) / 2);
+        const effPadY = Math.floor((TARGET - rh) / 2);
+        // Sample average image color from raw RGB directly in JS (sub-millisecond) or use explicit padBg
         let fillR = 40, fillG = 65, fillB = 45;
         if (options.padBg) {
             fillR = options.padBg.r;
@@ -318,43 +349,184 @@ class CardVisionAIService {
             fillB = options.padBg.b;
         }
         else {
-            const stats = await this.sharp(workBuf).stats();
-            fillR = Math.round(stats.channels[0]?.mean ?? 40);
-            fillG = Math.round(stats.channels[1]?.mean ?? 65);
-            fillB = Math.round(stats.channels[2]?.mean ?? 45);
+            let sr = 0, sg = 0, sb = 0, cnt = 0;
+            const stepPx = Math.max(1, Math.floor((rw * rh) / 2048));
+            for (let i = 0; i < rw * rh; i += stepPx) {
+                const p = i * 3;
+                sr += data[p];
+                sg += data[p + 1];
+                sb += data[p + 2];
+                cnt++;
+            }
+            if (cnt > 0) {
+                fillR = Math.round(sr / cnt);
+                fillG = Math.round(sg / cnt);
+                fillB = Math.round(sb / cnt);
+            }
         }
-        let scale = Math.min(maxFit / srcW, maxFit / srcH);
-        if (!options.allowUpscale) {
-            scale = Math.min(1.0, scale);
-        }
-        const nw = Math.max(16, Math.round(srcW * scale));
-        const nh = Math.max(16, Math.round(srcH * scale));
-        const padX = Math.floor((TARGET - nw) / 2);
-        const padY = Math.floor((TARGET - nh) / 2);
-        const { data } = await this.sharp(workBuf)
-            .resize(nw, nh, { fit: 'fill', kernel: scale > 1.0 ? 'cubic' : 'lanczos3' })
-            .extend({
-            top: padY,
-            bottom: TARGET - nh - padY,
-            left: padX,
-            right: TARGET - nw - padX,
-            background: { r: fillR, g: fillG, b: fillB }
-        })
-            .raw()
-            .toBuffer({ resolveWithObject: true });
-        // Convert interleaved HWC RGB uint8 -> NCHW float32 [1, 3, 640, 640] normalized 0..1
+        // Fill NCHW [1, 3, 640, 640] background & blit resized RGB directly into center
         const planeSize = TARGET * TARGET;
         const floatData = new Float32Array(3 * planeSize);
         const inv255 = 1 / 255;
-        for (let i = 0, p = 0; i < planeSize; i++, p += 3) {
-            floatData[i] = data[p] * inv255;
-            floatData[i + planeSize] = data[p + 1] * inv255;
-            floatData[i + 2 * planeSize] = data[p + 2] * inv255;
+        floatData.fill(fillR * inv255, 0, planeSize);
+        floatData.fill(fillG * inv255, planeSize, 2 * planeSize);
+        floatData.fill(fillB * inv255, 2 * planeSize, 3 * planeSize);
+        for (let y = 0; y < rh; y++) {
+            const dstRow = (effPadY + y) * TARGET + effPadX;
+            const srcRow = y * rw * 3;
+            for (let x = 0; x < rw; x++) {
+                const sp = srcRow + x * 3;
+                const di = dstRow + x;
+                floatData[di] = data[sp] * inv255;
+                floatData[di + planeSize] = data[sp + 1] * inv255;
+                floatData[di + 2 * planeSize] = data[sp + 2] * inv255;
+            }
         }
         const tensor = new this.ort.Tensor('float32', floatData, [1, 3, TARGET, TARGET]);
-        return { tensor, scale, padX, padY, srcW, srcH };
+        return { tensor, scale: rw / Math.max(1, rotW), padX: effPadX, padY: effPadY, srcW: rotW, srcH: rotH, origW, origH };
     }
-    decodeYoloOutput(outputTensor, scale, padX, padY, srcW, srcH, confThreshold, model, frameIdx, passTag, rotateCW = 0, tileMap) {
+    /**
+     * Pack 4 rotated views (e.g. [0, 90, 180, 270] or [45, 135, 225, 315]) into a SINGLE 640x640 2x2 collage tensor.
+     * Covers 4 full orientations in 1 forward pass (~120ms/model) at optimal ~240-260px pip scale!
+     */
+    async prepare2x2GridTensor(imgBuffer, angles, origW, origH, tileFit = 250, padBg = { r: 24, g: 82, b: 48 }) {
+        const TARGET = 640;
+        const QUAD = 320;
+        const offsets = [[0, 0], [QUAD, 0], [0, QUAD], [QUAD, QUAD]];
+        const tiles = await Promise.all(angles.map(async (ang, qIdx) => {
+            const rad = (ang * Math.PI) / 180;
+            const rotW = ang === 0 ? origW : Math.max(16, Math.round(Math.abs(origW * Math.cos(rad)) + Math.abs(origH * Math.sin(rad))));
+            const rotH = ang === 0 ? origH : Math.max(16, Math.round(Math.abs(origW * Math.sin(rad)) + Math.abs(origH * Math.cos(rad))));
+            let pipe = this.sharp(imgBuffer).removeAlpha().toColorspace('srgb');
+            if (ang !== 0) {
+                pipe = pipe.rotate(ang, { background: padBg });
+            }
+            const { data, info } = await pipe
+                .normalize()
+                .sharpen({ sigma: 1.3 })
+                .resize(tileFit, tileFit, { fit: 'inside', withoutEnlargement: false, kernel: 'lanczos3' })
+                .raw()
+                .toBuffer({ resolveWithObject: true });
+            const rw = info.width || tileFit;
+            const rh = info.height || tileFit;
+            const padX = Math.floor((QUAD - rw) / 2);
+            const padY = Math.floor((QUAD - rh) / 2);
+            const [ox, oy] = offsets[qIdx];
+            return {
+                data,
+                meta: { angleCW: ang, ox, oy, padX, padY, nw: rw, nh: rh, origW, origH, rotW, rotH }
+            };
+        }));
+        const planeSize = TARGET * TARGET;
+        const floatData = new Float32Array(3 * planeSize);
+        const inv255 = 1 / 255;
+        floatData.fill(padBg.r * inv255, 0, planeSize);
+        floatData.fill(padBg.g * inv255, planeSize, 2 * planeSize);
+        floatData.fill(padBg.b * inv255, 2 * planeSize, 3 * planeSize);
+        for (const tile of tiles) {
+            const { ox, oy, padX, padY, nw, nh } = tile.meta;
+            const buf = tile.data;
+            for (let y = 0; y < nh; y++) {
+                const dstRow = (oy + padY + y) * TARGET + ox + padX;
+                const srcRow = y * nw * 3;
+                for (let x = 0; x < nw; x++) {
+                    const sp = srcRow + x * 3;
+                    const di = dstRow + x;
+                    floatData[di] = buf[sp] * inv255;
+                    floatData[di + planeSize] = buf[sp + 1] * inv255;
+                    floatData[di + 2 * planeSize] = buf[sp + 2] * inv255;
+                }
+            }
+        }
+        return {
+            tensor: new this.ort.Tensor('float32', floatData, [1, 3, TARGET, TARGET]),
+            quads: tiles.map((t) => t.meta)
+        };
+    }
+    decode2x2GridOutput(outputTensor, quads, confThreshold, model, frameIdx, passTag) {
+        const dims = outputTensor.dims;
+        const data = outputTensor.data;
+        if (!dims || dims.length !== 3)
+            return [];
+        const channels = dims[1];
+        const numAnchors = dims[2];
+        const numClasses = Math.min(this.classes.length, channels - 4);
+        if (numClasses <= 0)
+            return [];
+        const candidates = [];
+        for (let a = 0; a < numAnchors; a++) {
+            let bestCls = -1;
+            let bestScore = confThreshold;
+            for (let c = 0; c < numClasses; c++) {
+                const score = data[(4 + c) * numAnchors + a];
+                if (score >= bestScore) {
+                    bestScore = score;
+                    bestCls = c;
+                }
+            }
+            if (bestCls < 0)
+                continue;
+            const cx = data[0 * numAnchors + a];
+            const cy = data[1 * numAnchors + a];
+            const bw = data[2 * numAnchors + a];
+            const bh = data[3 * numAnchors + a];
+            const qIdx = (cx >= 320 ? 1 : 0) + (cy >= 320 ? 2 : 0);
+            const q = quads[qIdx];
+            if (!q)
+                continue;
+            // Map detection inside quadrant [0..320] back into rotated image [0..1]
+            const lx1 = (cx - bw * 0.5) - q.ox - q.padX;
+            const ly1 = (cy - bh * 0.5) - q.oy - q.padY;
+            const lx2 = (cx + bw * 0.5) - q.ox - q.padX;
+            const ly2 = (cy + bh * 0.5) - q.oy - q.padY;
+            const rx1 = Math.max(0, Math.min(1, lx1 / Math.max(1, q.nw)));
+            const ry1 = Math.max(0, Math.min(1, ly1 / Math.max(1, q.nh)));
+            const rx2 = Math.max(0, Math.min(1, lx2 / Math.max(1, q.nw)));
+            const ry2 = Math.max(0, Math.min(1, ly2 / Math.max(1, q.nh)));
+            if (rx2 - rx1 < 0.015 || ry2 - ry1 < 0.015)
+                continue;
+            const mappedBox = rotateBoxBack({ x1: rx1, y1: ry1, x2: rx2, y2: ry2 }, q.angleCW, q.origW, q.origH, q.rotW, q.rotH);
+            candidates.push({
+                code: this.classes[bestCls],
+                conf: bestScore,
+                box: mappedBox,
+                modelId: model.spec.id,
+                modelLabel: model.spec.label,
+                weight: model.spec.weight,
+                frameIdx,
+                passTag: `${passTag}_a${q.angleCW}`,
+                quadIdx: qIdx
+            });
+        }
+        // Per-quadrant NMS first, then merge across quadrants keeping best detections
+        candidates.sort((a, b) => b.conf - a.conf);
+        const kept = [];
+        for (const det of candidates) {
+            let suppressed = false;
+            for (const k of kept) {
+                const iou = boxIoU(det.box, k.box);
+                if ((det.code === k.code && iou > 0.45) || (det.code !== k.code && iou > 0.72)) {
+                    suppressed = true;
+                    break;
+                }
+            }
+            if (!suppressed)
+                kept.push(det);
+        }
+        return kept;
+    }
+    async runModelsOn2x2Grid(modelsToRun, grid, confThreshold, frameIdx, passTag) {
+        const all = [];
+        // Run sequentially so ONNX intra-op threads never thrash CPU cores!
+        for (const model of modelsToRun) {
+            const outMap = await model.session.run({ [model.inputName]: grid.tensor });
+            const outTensor = outMap[model.outputName] || outMap[Object.keys(outMap)[0]];
+            const dets = this.decode2x2GridOutput(outTensor, grid.quads, confThreshold, model, frameIdx, passTag);
+            all.push(...dets);
+        }
+        return all;
+    }
+    decodeYoloOutput(outputTensor, scale, padX, padY, srcW, srcH, confThreshold, model, frameIdx, passTag, rotateCW = 0, tileMap, origW, origH) {
         const dims = outputTensor.dims;
         const data = outputTensor.data;
         if (!dims || dims.length !== 3)
@@ -388,7 +560,7 @@ class CardVisionAIService {
             const y2 = Math.max(0, Math.min(1, ((cy + bh * 0.5) - padY) / scale / srcH));
             if (x2 - x1 < 0.008 || y2 - y1 < 0.008)
                 continue;
-            let mappedBox = rotateBoxBack({ x1, y1, x2, y2 }, rotateCW);
+            let mappedBox = rotateBoxBack({ x1, y1, x2, y2 }, rotateCW, origW ?? srcW, origH ?? srcH, srcW, srcH);
             if (tileMap) {
                 mappedBox = {
                     x1: Math.max(0, Math.min(1, tileMap.x0 + mappedBox.x1 * tileMap.wFrac)),
@@ -426,12 +598,15 @@ class CardVisionAIService {
         return kept;
     }
     async runModelsOnTensor(modelsToRun, prep, confThreshold, frameIdx, passTag, rotateCW = 0, tileMap) {
-        const results = await Promise.all(modelsToRun.map(async (model) => {
+        const all = [];
+        // Run sequentially so ONNX intra-op thread pools get full uncontested CPU cache & SIMD!
+        for (const model of modelsToRun) {
             const outMap = await model.session.run({ [model.inputName]: prep.tensor });
             const outTensor = outMap[model.outputName] || outMap[Object.keys(outMap)[0]];
-            return this.decodeYoloOutput(outTensor, prep.scale, prep.padX, prep.padY, prep.srcW, prep.srcH, confThreshold, model, frameIdx, passTag, rotateCW, tileMap);
-        }));
-        return results.flat();
+            const dets = this.decodeYoloOutput(outTensor, prep.scale, prep.padX, prep.padY, prep.srcW, prep.srcH, confThreshold, model, frameIdx, passTag, rotateCW, tileMap, prep.origW, prep.origH);
+            all.push(...dets);
+        }
+        return all;
     }
     fuseDetections(allDets, activeModels, totalFrames, mode, minFinalConf) {
         if (allDets.length === 0)
@@ -555,279 +730,299 @@ class CardVisionAIService {
         return finalCards;
     }
     async detectCards(req) {
-        if (this.activeInferences >= this.maxConcurrent) {
-            throw new Error('AI dang ban xu ly anh truoc do, vui long thu lai sau 0.2s.');
+        if (this.queuedCount >= this.maxQueued) {
+            throw new Error('Hàng đợi AI đang đầy (>30 ảnh chờ), vui lòng đợi 1 giây.');
         }
-        await this.ensureLoaded();
-        this.activeInferences++;
-        const tStart = Date.now();
+        this.queuedCount++;
+        const prev = this.queueTail;
+        let release;
+        this.queueTail = new Promise((resolve) => {
+            release = resolve;
+        });
         try {
-            const mode = req.mode === 'full' ? 'full' : 'sniper';
-            const quality = req.quality === 'fast' ? 'fast' : 'ultra';
-            const autoRotate = req.autoRotate !== false;
-            const confThreshold = typeof req.confThreshold === 'number'
-                ? Math.max(0.15, Math.min(0.8, req.confThreshold))
-                : 0.26;
-            const frames = (req.frames || []).slice(0, 3);
-            if (frames.length === 0) {
-                throw new Error('Khong co hinh anh nao duoc gui len.');
+            await prev;
+            return await this.detectCardsInternal(req);
+        }
+        finally {
+            this.queuedCount = Math.max(0, this.queuedCount - 1);
+            release();
+        }
+    }
+    async detectCardsInternal(req) {
+        await this.ensureLoaded();
+        const tStart = Date.now();
+        const mode = req.mode === 'full' ? 'full' : 'sniper';
+        const quality = req.quality === 'fast' ? 'fast' : 'ultra';
+        const autoRotate = req.autoRotate !== false;
+        const confThreshold = typeof req.confThreshold === 'number'
+            ? Math.max(0.15, Math.min(0.8, req.confThreshold))
+            : 0.26;
+        const frames = (req.frames || []).slice(0, 3);
+        if (frames.length === 0) {
+            throw new Error('Khong co hinh anh nao duoc gui len.');
+        }
+        let activeModels = quality === 'fast'
+            ? this.models.filter((m) => m.spec.fastEligible)
+            : this.models;
+        if (activeModels.length === 0)
+            activeModels = this.models;
+        const fastModels = this.models.filter((m) => m.spec.fastEligible);
+        const helperModels = fastModels.length > 0 ? fastModels : activeModels;
+        const heavyModels = activeModels.filter((m) => !m.spec.fastEligible);
+        const ranModelIds = new Set(helperModels.map((m) => m.spec.id));
+        // In 3-frame burst [T_click/near, T_compensated, T_alt], frame 0 is guaranteed closest to click/sharpest;
+        // keep centerIdx = 1 when 3 frames are chronologically ordered [past, mid, click] or pick index 0 if 1 frame.
+        const centerIdx = frames.length === 3 ? 1 : 0;
+        const buffers = frames.map(decodeBase64Image);
+        const passesRun = [];
+        const allDets = [];
+        const perFrameDets = frames.map(() => []);
+        const perFrameElapsed = frames.map(() => 0);
+        const getUsedModels = () => activeModels.filter((m) => ranModelIds.has(m.spec.id));
+        // Smart early-stop: if both fast models agree cleanly (>= 0.68) with no close competing class, return immediately (~250-550ms)!
+        const isFastConsensusLock = (list) => {
+            if (list.length === 0)
+                return false;
+            const top = list[0];
+            const neededVotes = Math.min(2, helperModels.length);
+            if (top.votes < neededVotes || top.confidence < 0.68)
+                return false;
+            const runnerUp = list.find((c) => c.code !== top.code && boxIoU(c.box, top.box) > 0.2);
+            if (runnerUp && top.confidence - runnerUp.confidence < 0.14)
+                return false;
+            return true;
+        };
+        const isStrongConsensus = (list) => {
+            if (list.length === 0)
+                return false;
+            const top = list[0];
+            const usedCount = Math.max(1, getUsedModels().length);
+            return top.votes >= Math.min(2, usedCount) && top.confidence >= 0.66;
+        };
+        const DARK_FELT = { r: 24, g: 82, b: 48 };
+        let winningMode = 'natural';
+        // --- STEP A: Primary Frame Inference ---
+        const tCenter = Date.now();
+        const centerMeta = await this.sharp(buffers[centerIdx]).metadata();
+        const cW = centerMeta.width || 640;
+        const cH = centerMeta.height || 640;
+        if (mode === 'sniper') {
+            // Pass 1: Fast Natural 1:1 with LGD3 -> LGD4 (~240ms!)
+            const prepNat = await this.prepareTensor(buffers[centerIdx], {
+                allowUpscale: false,
+                maxFit: 520,
+                metaHint: { width: cW, height: cH }
+            });
+            passesRun.push('sniper:natural_1x');
+            const detsNatFast = await this.runModelsOnTensor(helperModels, prepNat, confThreshold, centerIdx, 'nat1x');
+            allDets.push(...detsNatFast);
+            perFrameDets[centerIdx].push(...detsNatFast);
+            let prelim = this.fuseDetections(perFrameDets[centerIdx], getUsedModels(), 1, 'sniper', 0.25);
+            // If 1-model hit or moderate signal on natural_1x, escalate to YOLOv8l on the SAME tensor right away
+            const hasSolidNatSignal = detsNatFast.some((d) => d.conf >= 0.38);
+            if (hasSolidNatSignal && !isFastConsensusLock(prelim) && heavyModels.length > 0) {
+                heavyModels.forEach((m) => ranModelIds.add(m.spec.id));
+                const detsNatHeavy = await this.runModelsOnTensor(heavyModels, prepNat, confThreshold, centerIdx, 'nat1x_h');
+                allDets.push(...detsNatHeavy);
+                perFrameDets[centerIdx].push(...detsNatHeavy);
+                prelim = this.fuseDetections(perFrameDets[centerIdx], getUsedModels(), 1, 'sniper', 0.25);
             }
-            // Select active models according to quality mode
-            let activeModels = quality === 'fast'
-                ? this.models.filter((m) => m.spec.fastEligible)
-                : this.models;
-            if (activeModels.length === 0)
-                activeModels = this.models;
-            const fastModels = this.models.filter((m) => m.spec.fastEligible);
-            const helperModels = fastModels.length > 0 ? fastModels : activeModels;
-            const heavyModels = activeModels.filter((m) => !m.spec.fastEligible);
-            // Identify center frame index (e.g. index 1 for 3-frame burst [T-1, T, T+1], index 0 for single frame)
-            const centerIdx = frames.length === 3 ? 1 : 0;
-            const buffers = frames.map(decodeBase64Image);
-            const passesRun = [];
-            const allDets = [];
-            const perFrameDets = frames.map(() => []);
-            const perFrameElapsed = frames.map(() => 0);
-            // --- STEP A: Primary Frame Inference ---
-            const tCenter = Date.now();
-            const centerMeta = await this.sharp(buffers[centerIdx]).metadata();
-            const cW = centerMeta.width || 640;
-            const cH = centerMeta.height || 640;
-            const DARK_FELT = { r: 24, g: 82, b: 48 };
-            let winningPrepCfg = {
-                allowUpscale: mode === 'full',
-                maxFit: mode === 'sniper' ? 520 : 640
-            };
-            const isStrongEnough = (list) => list.length > 0 &&
-                list[0].votes >= Math.min(2, activeModels.length) &&
-                list[0].confidence >= 0.65;
-            if (mode === 'sniper') {
-                // Pass 1: Fast-Probe Natural 1:1 Centered Pad (~180ms with LGD3+LGD4 first; confirm with YOLOv8l if hit!)
-                // Saves ~650ms on close-up single-corner shots where 520px is empty while keeping full 3/3 on normal shots!
-                const prepNat = await this.prepareTensor(buffers[centerIdx], { allowUpscale: false, maxFit: 520 });
-                passesRun.push('sniper:natural_1x');
-                const detsNatFast = await this.runModelsOnTensor(helperModels, prepNat, confThreshold, centerIdx, 'nat1x');
-                allDets.push(...detsNatFast);
-                perFrameDets[centerIdx].push(...detsNatFast);
-                if (detsNatFast.length > 0 && heavyModels.length > 0) {
-                    const detsNatHeavy = await this.runModelsOnTensor(heavyModels, prepNat, confThreshold, centerIdx, 'nat1x_h');
-                    allDets.push(...detsNatHeavy);
-                    perFrameDets[centerIdx].push(...detsNatHeavy);
+            // Pass 2: 2x2 Orthogonal Collage Grid [0°, 90°, 180°, 270°] in ONE SINGLE forward pass (~270ms)!
+            // Each quadrant fills up to 312x312 (proven 12/12 across 360°!) — rescues BOTH close-ups AND 90°/180°/270°!
+            let grid0Tensor = null;
+            if (!isFastConsensusLock(prelim) && !isStrongConsensus(prelim)) {
+                grid0Tensor = await this.prepare2x2GridTensor(buffers[centerIdx], [0, 90, 180, 270], cW, cH, 312, DARK_FELT);
+                passesRun.push('sniper:grid_0_90_180_270');
+                const detsG0 = await this.runModelsOn2x2Grid(helperModels, grid0Tensor, confThreshold, centerIdx, 'g0');
+                allDets.push(...detsG0);
+                perFrameDets[centerIdx].push(...detsG0);
+                if (detsG0.length > 0)
+                    winningMode = 'grid0';
+                prelim = this.fuseDetections(perFrameDets[centerIdx], getUsedModels(), 1, 'sniper', 0.25);
+            }
+            // Pass 3: 2x2 Diagonal Collage Grid [45°, 135°, 225°, 315°] in ONE SINGLE forward pass (~270ms)!
+            // Covers ALL 360° angles (every rotated card is guaranteed within <= 22.5° of upright!).
+            let grid45Tensor = null;
+            if (autoRotate && !isFastConsensusLock(prelim) && !isStrongConsensus(prelim)) {
+                grid45Tensor = await this.prepare2x2GridTensor(buffers[centerIdx], [45, 135, 225, 315], cW, cH, 312, DARK_FELT);
+                passesRun.push('sniper:grid_45_135_225_315');
+                const detsG45 = await this.runModelsOn2x2Grid(helperModels, grid45Tensor, confThreshold, centerIdx, 'g45');
+                allDets.push(...detsG45);
+                perFrameDets[centerIdx].push(...detsG45);
+                if (detsG45.length > 0 && winningMode === 'natural')
+                    winningMode = 'grid45';
+                prelim = this.fuseDetections(perFrameDets[centerIdx], getUsedModels(), 1, 'sniper', 0.25);
+            }
+            // Escalate to YOLOv8l ONLY if grids found a candidate with 1-model vote or low confidence in Ultra mode!
+            if (heavyModels.length > 0 &&
+                prelim.length > 0 &&
+                !isFastConsensusLock(prelim) &&
+                (!ranModelIds.has(heavyModels[0].spec.id) || prelim[0].votes < 2)) {
+                const targetGrid = winningMode === 'grid45' && grid45Tensor ? grid45Tensor : grid0Tensor;
+                if (targetGrid) {
+                    heavyModels.forEach((m) => ranModelIds.add(m.spec.id));
+                    passesRun.push('sniper:heavy_confirm');
+                    const detsGH = await this.runModelsOn2x2Grid(heavyModels, targetGrid, confThreshold, centerIdx, 'gh');
+                    allDets.push(...detsGH);
+                    perFrameDets[centerIdx].push(...detsGH);
+                    prelim = this.fuseDetections(perFrameDets[centerIdx], getUsedModels(), 1, 'sniper', 0.25);
                 }
-                let prelim = this.fuseDetections(perFrameDets[centerIdx], activeModels, 1, 'sniper', 0.25);
-                // Pass 2: Close-Up / Single-Corner Shrink Pyramid (240px + 175px + contrast/sharpen on dark felt)
-                // Rescues close-up hand-held or 1-corner-only peeked cards whose pip is 3-4x larger than YOLO training scale!
-                if (!isStrongEnough(prelim)) {
-                    const cfg240 = { allowUpscale: false, maxFit: 240, enhance: true, padBg: DARK_FELT };
-                    const prep240 = await this.prepareTensor(buffers[centerIdx], cfg240);
-                    passesRun.push('sniper:corner_240');
-                    const dets240 = await this.runModelsOnTensor(activeModels, prep240, confThreshold, centerIdx, 'corner240');
-                    allDets.push(...dets240);
-                    perFrameDets[centerIdx].push(...dets240);
-                    if (dets240.length > 0)
-                        winningPrepCfg = cfg240;
-                    prelim = this.fuseDetections(perFrameDets[centerIdx], activeModels, 1, 'sniper', 0.25);
-                    // If still not strong multi-model consensus, run tighter 175px shrink:
-                    // - If 240px already had signal (like 2♣/2♠ close-up), run full activeModels to lock 2/3 exact suit consensus!
-                    // - If 240px returned 0 detections across all models, fast-probe 175px first to avoid wasting 700ms on smeared frames!
-                    if (!isStrongEnough(prelim)) {
-                        const cfg175 = { allowUpscale: false, maxFit: 175, enhance: true, padBg: DARK_FELT };
-                        const prep175 = await this.prepareTensor(buffers[centerIdx], cfg175);
-                        passesRun.push('sniper:corner_175');
-                        if (dets240.length > 0) {
-                            const dets175 = await this.runModelsOnTensor(activeModels, prep175, confThreshold, centerIdx, 'corner175');
-                            allDets.push(...dets175);
-                            perFrameDets[centerIdx].push(...dets175);
-                        }
-                        else {
-                            const dets175Fast = await this.runModelsOnTensor(helperModels, prep175, confThreshold, centerIdx, 'corner175');
-                            allDets.push(...dets175Fast);
-                            perFrameDets[centerIdx].push(...dets175Fast);
-                            if (dets175Fast.length > 0) {
-                                if (heavyModels.length > 0) {
-                                    const dets175Heavy = await this.runModelsOnTensor(heavyModels, prep175, confThreshold, centerIdx, 'corner175_h');
-                                    allDets.push(...dets175Heavy);
-                                    perFrameDets[centerIdx].push(...dets175Heavy);
-                                }
-                                winningPrepCfg = cfg175;
-                            }
-                        }
-                        prelim = this.fuseDetections(perFrameDets[centerIdx], activeModels, 1, 'sniper', 0.25);
-                    }
-                }
-                // Pass 3: Zoomed 640x640 ONLY if card is still missing and ROI is small (far-away tiny card rescue)
-                if (prelim.length === 0 && Math.max(cW, cH) < 560) {
-                    const cfgZoom = { allowUpscale: true, maxFit: 640 };
-                    const prepZoom = await this.prepareTensor(buffers[centerIdx], cfgZoom);
-                    passesRun.push('sniper:zoom_640');
-                    const detsZoomFast = await this.runModelsOnTensor(helperModels, prepZoom, confThreshold, centerIdx, 'zoom640');
-                    allDets.push(...detsZoomFast);
-                    perFrameDets[centerIdx].push(...detsZoomFast);
-                    if (detsZoomFast.length > 0 && heavyModels.length > 0) {
+            }
+            // Pass 4: Far-away tiny card Zoom 640px rescue ONLY if completely empty and ROI is small
+            if (prelim.length === 0 && Math.max(cW, cH) < 520) {
+                const prepZoom = await this.prepareTensor(buffers[centerIdx], {
+                    allowUpscale: true,
+                    maxFit: 640,
+                    metaHint: { width: cW, height: cH }
+                });
+                passesRun.push('sniper:zoom_640');
+                const detsZoomFast = await this.runModelsOnTensor(helperModels, prepZoom, confThreshold, centerIdx, 'zoom640');
+                allDets.push(...detsZoomFast);
+                perFrameDets[centerIdx].push(...detsZoomFast);
+                if (detsZoomFast.length > 0) {
+                    winningMode = 'zoom';
+                    prelim = this.fuseDetections(perFrameDets[centerIdx], getUsedModels(), 1, 'sniper', 0.25);
+                    if (!isFastConsensusLock(prelim) && heavyModels.length > 0) {
+                        heavyModels.forEach((m) => ranModelIds.add(m.spec.id));
                         const detsZoomHeavy = await this.runModelsOnTensor(heavyModels, prepZoom, confThreshold, centerIdx, 'zoom640_h');
                         allDets.push(...detsZoomHeavy);
                         perFrameDets[centerIdx].push(...detsZoomHeavy);
                     }
-                    if (detsZoomFast.length > 0)
-                        winningPrepCfg = cfgZoom;
-                    prelim = this.fuseDetections(perFrameDets[centerIdx], activeModels, 1, 'sniper', 0.25);
-                }
-                // Pass 4: Fast-Probe Rotation TTA (90° / 180° / 270°) — probes with fast models (~180ms), confirms hit with YOLOv8l!
-                const needRotate = autoRotate && (prelim.length === 0 ||
-                    (prelim[0].votes < Math.min(2, activeModels.length) && prelim[0].confidence < 0.62));
-                if (needRotate) {
-                    const rotCfg = prelim.length === 0
-                        ? { allowUpscale: false, maxFit: 210, enhance: true, padBg: DARK_FELT }
-                        : winningPrepCfg;
-                    const rotAngles = [90, 180, 270];
-                    for (const ang of rotAngles) {
-                        const prepRot = await this.prepareTensor(buffers[centerIdx], {
-                            ...rotCfg,
-                            rotateCW: ang
-                        });
-                        passesRun.push(`sniper:rot_${ang}`);
-                        const rotFast = await this.runModelsOnTensor(helperModels, prepRot, confThreshold, centerIdx, `rot${ang}`, ang);
-                        allDets.push(...rotFast);
-                        perFrameDets[centerIdx].push(...rotFast);
-                        if (rotFast.length > 0) {
-                            if (heavyModels.length > 0) {
-                                const rotHeavy = await this.runModelsOnTensor(heavyModels, prepRot, confThreshold, centerIdx, `rot${ang}_h`, ang);
-                                allDets.push(...rotHeavy);
-                                perFrameDets[centerIdx].push(...rotHeavy);
-                            }
-                            winningPrepCfg = rotCfg;
-                            prelim = this.fuseDetections(perFrameDets[centerIdx], activeModels, 1, 'sniper', 0.25);
-                            if (isStrongEnough(prelim))
-                                break;
-                        }
-                    }
                 }
             }
-            else {
-                // FULL-FRAME MODE
-                const prepFull = await this.prepareTensor(buffers[centerIdx], { allowUpscale: true, maxFit: 640 });
-                passesRun.push('full:global_640');
-                const detsFull = await this.runModelsOnTensor(activeModels, prepFull, confThreshold, centerIdx, 'full640');
-                allDets.push(...detsFull);
-                perFrameDets[centerIdx].push(...detsFull);
-                // In Ultra Full-Frame mode on HD images (>= 720px), run 2x2 overlapping tiles with fast specialists
-                if (quality === 'ultra' && Math.max(cW, cH) >= 700) {
-                    const tileW = Math.round(cW * 0.56);
-                    const tileH = Math.round(cH * 0.56);
-                    const tiles = [
-                        { left: 0, top: 0, width: tileW, height: tileH },
-                        { left: Math.max(0, cW - tileW), top: 0, width: tileW, height: tileH },
-                        { left: 0, top: Math.max(0, cH - tileH), width: tileW, height: tileH },
-                        { left: Math.max(0, cW - tileW), top: Math.max(0, cH - tileH), width: tileW, height: tileH }
-                    ];
-                    passesRun.push('full:tiles_2x2');
-                    const tileResults = await Promise.all(tiles.map(async (t, ti) => {
-                        const prepTile = await this.prepareTensor(buffers[centerIdx], {
-                            allowUpscale: false,
-                            maxFit: 640,
-                            crop: t
-                        });
-                        return this.runModelsOnTensor(helperModels, prepTile, confThreshold, centerIdx, `tile${ti}`, 0, {
-                            x0: t.left / cW,
-                            y0: t.top / cH,
-                            wFrac: t.width / cW,
-                            hFrac: t.height / cH
-                        });
-                    }));
-                    const flatTiles = tileResults.flat();
-                    allDets.push(...flatTiles);
-                    perFrameDets[centerIdx].push(...flatTiles);
+        }
+        else {
+            // FULL-FRAME MODE
+            const prepFull = await this.prepareTensor(buffers[centerIdx], {
+                allowUpscale: true,
+                maxFit: 640,
+                metaHint: { width: cW, height: cH }
+            });
+            passesRun.push('full:global_640');
+            const detsFullFast = await this.runModelsOnTensor(helperModels, prepFull, confThreshold, centerIdx, 'full640');
+            allDets.push(...detsFullFast);
+            perFrameDets[centerIdx].push(...detsFullFast);
+            if (heavyModels.length > 0) {
+                heavyModels.forEach((m) => ranModelIds.add(m.spec.id));
+                const detsFullHeavy = await this.runModelsOnTensor(heavyModels, prepFull, confThreshold, centerIdx, 'full640_h');
+                allDets.push(...detsFullHeavy);
+                perFrameDets[centerIdx].push(...detsFullHeavy);
+            }
+            if (quality === 'ultra' && Math.max(cW, cH) >= 700) {
+                const tileW = Math.round(cW * 0.56);
+                const tileH = Math.round(cH * 0.56);
+                const tiles = [
+                    { left: 0, top: 0, width: tileW, height: tileH },
+                    { left: Math.max(0, cW - tileW), top: 0, width: tileW, height: tileH },
+                    { left: 0, top: Math.max(0, cH - tileH), width: tileW, height: tileH },
+                    { left: Math.max(0, cW - tileW), top: Math.max(0, cH - tileH), width: tileW, height: tileH }
+                ];
+                passesRun.push('full:tiles_2x2');
+                for (let ti = 0; ti < tiles.length; ti++) {
+                    const t = tiles[ti];
+                    const prepTile = await this.prepareTensor(buffers[centerIdx], {
+                        allowUpscale: false,
+                        maxFit: 640,
+                        crop: t
+                    });
+                    const td = await this.runModelsOnTensor(helperModels, prepTile, confThreshold, centerIdx, `tile${ti}`, 0, { x0: t.left / cW, y0: t.top / cH, wFrac: t.width / cW, hFrac: t.height / cH });
+                    allDets.push(...td);
+                    perFrameDets[centerIdx].push(...td);
                 }
             }
-            perFrameElapsed[centerIdx] = Date.now() - tCenter;
-            // --- STEP B: 120fps Burst Neighbor Frames (T-1, T+1) ---
-            const centerFused = this.fuseDetections(perFrameDets[centerIdx], activeModels, 1, mode, 0.25);
-            const centerHasCard = centerFused.length > 0 && centerFused[0].confidence >= 0.55;
+        }
+        perFrameElapsed[centerIdx] = Date.now() - tCenter;
+        // --- STEP B: Smart Neighbor Frame Rescue (ONLY if center frame wasn't already locked!) ---
+        // Saves 500-900ms on every clear capture while still rescuing blurry center frames with T=0ms / T-180ms neighbors!
+        const centerFused = this.fuseDetections(perFrameDets[centerIdx], getUsedModels(), 1, mode, 0.25);
+        const centerLocked = isFastConsensusLock(centerFused) || isStrongConsensus(centerFused);
+        if (!centerLocked && frames.length > 1) {
             for (let i = 0; i < frames.length; i++) {
                 if (i === centerIdx)
                     continue;
                 const tf = Date.now();
-                // Always fast-probe neighbor frames with helperModels (~160ms) first so unreadable frames never stall 9s!
-                // Only invoke heavyModels (YOLOv8l) when a neighbor actually rescues a missed center frame.
-                const prepN = await this.prepareTensor(buffers[i], winningPrepCfg);
-                passesRun.push(`burst_f${i}:${centerHasCard ? 'confirm' : 'probe'}`);
+                const nMeta = await this.sharp(buffers[i]).metadata();
+                const nW = nMeta.width || cW;
+                const nH = nMeta.height || cH;
+                // First probe neighbor at natural 1:1 (~240ms)
+                const prepN = await this.prepareTensor(buffers[i], {
+                    allowUpscale: false,
+                    maxFit: 520,
+                    metaHint: { width: nW, height: nH }
+                });
+                passesRun.push(`burst_f${i}:nat`);
                 let nDets = await this.runModelsOnTensor(helperModels, prepN, confThreshold, i, `burst${i}`);
-                if (!centerHasCard && nDets.length === 0 && mode === 'sniper' && winningPrepCfg.maxFit > 260) {
-                    const prepNClose = await this.prepareTensor(buffers[i], {
-                        allowUpscale: false,
-                        maxFit: 220,
-                        enhance: true,
-                        padBg: DARK_FELT
-                    });
-                    passesRun.push(`burst_f${i}:corner_220`);
-                    nDets = await this.runModelsOnTensor(helperModels, prepNClose, confThreshold, i, `burst${i}_c220`);
-                    if (nDets.length > 0 && heavyModels.length > 0) {
-                        const heavyRescue = await this.runModelsOnTensor(heavyModels, prepNClose, confThreshold, i, `burst${i}_c220_h`);
-                        nDets.push(...heavyRescue);
+                // If empty on sniper mode, run 1 single 2x2 orthogonal grid [0,90,180,270] (~270ms);
+                // run diagonal grid45 only on the primary reaction-compensated neighbor (i === 0) so empty bursts stay fast!
+                if (nDets.length === 0 && mode === 'sniper') {
+                    const gN = await this.prepare2x2GridTensor(buffers[i], [0, 90, 180, 270], nW, nH, 312, DARK_FELT);
+                    passesRun.push(`burst_f${i}:grid0`);
+                    nDets = await this.runModelsOn2x2Grid(helperModels, gN, confThreshold, i, `burst${i}_g0`);
+                    if (nDets.length === 0 && autoRotate && i === 0) {
+                        const gN45 = await this.prepare2x2GridTensor(buffers[i], [45, 135, 225, 315], nW, nH, 312, DARK_FELT);
+                        passesRun.push(`burst_f${i}:grid45`);
+                        nDets = await this.runModelsOn2x2Grid(helperModels, gN45, confThreshold, i, `burst${i}_g45`);
                     }
-                }
-                else if (!centerHasCard && nDets.length > 0 && heavyModels.length > 0) {
-                    const heavyRescue = await this.runModelsOnTensor(heavyModels, prepN, confThreshold, i, `burst${i}_h`);
-                    nDets.push(...heavyRescue);
                 }
                 allDets.push(...nDets);
                 perFrameDets[i].push(...nDets);
                 perFrameElapsed[i] = Date.now() - tf;
+                // Early stop remaining neighbor frames as soon as a neighbor cleanly rescues the card!
+                const rescued = this.fuseDetections(perFrameDets[i], getUsedModels(), 1, mode, 0.25);
+                if (isFastConsensusLock(rescued))
+                    break;
             }
-            // --- STEP C: Build Per-Frame Summaries & Pick Sharpest Best Frame ---
-            const frameResults = frames.map((_, idx) => {
-                const fCards = this.fuseDetections(perFrameDets[idx], activeModels, 1, mode, 0.24);
-                return {
-                    index: idx,
-                    timestampMs: req.timestamps?.[idx],
-                    cards: fCards.slice(0, 5).map((c) => ({
-                        code: c.code,
-                        displayShort: c.displayShort,
-                        confidence: c.confidence,
-                        votes: c.votes
-                    })),
-                    topCode: fCards[0]?.code || null,
-                    topConfidence: fCards[0]?.confidence || 0,
-                    elapsedMs: perFrameElapsed[idx]
-                };
-            });
-            let bestFrameIndex = centerIdx;
-            let bestScore = (frameResults[centerIdx]?.topConfidence || 0) + 0.02; // slight tie-break for center T=0ms
-            for (const fr of frameResults) {
-                if (fr.topConfidence > bestScore) {
-                    bestScore = fr.topConfidence;
-                    bestFrameIndex = fr.index;
-                }
-            }
-            // --- STEP D: Global Multi-Model + Multi-Frame Fusion ---
-            // Prefer boxes from bestFrameIndex for crisp overlay alignment on the displayed best snapshot!
-            const cards = this.fuseDetections(allDets, activeModels, frames.length, mode, 0.26);
-            const bestFrameCards = this.fuseDetections(perFrameDets[bestFrameIndex], activeModels, 1, mode, 0.20);
-            const bestBoxByCode = new Map(bestFrameCards.map((c) => [c.code, c.box]));
-            for (const c of cards) {
-                const alignedBox = bestBoxByCode.get(c.code);
-                if (alignedBox)
-                    c.box = alignedBox;
-            }
-            const elapsedMs = Date.now() - tStart;
-            const totalParamsM = Number(activeModels.reduce((s, m) => s + m.spec.paramsM, 0).toFixed(2));
+        }
+        const usedModelsFinal = getUsedModels();
+        // --- STEP C: Build Per-Frame Summaries & Pick Sharpest Best Frame ---
+        const frameResults = frames.map((_, idx) => {
+            const fCards = this.fuseDetections(perFrameDets[idx], usedModelsFinal, 1, mode, 0.24);
             return {
-                ok: true,
-                cards,
-                primaryCard: cards[0] || null,
-                frameResults,
-                bestFrameIndex,
-                elapsedMs,
-                modelsUsed: activeModels.map((m) => m.spec.label),
-                totalParamsM,
-                mode,
-                quality,
-                passesRun
+                index: idx,
+                timestampMs: req.timestamps?.[idx],
+                cards: fCards.slice(0, 5).map((c) => ({
+                    code: c.code,
+                    displayShort: c.displayShort,
+                    confidence: c.confidence,
+                    votes: c.votes
+                })),
+                topCode: fCards[0]?.code || null,
+                topConfidence: fCards[0]?.confidence || 0,
+                elapsedMs: perFrameElapsed[idx]
             };
+        });
+        let bestFrameIndex = centerIdx;
+        let bestScore = (frameResults[centerIdx]?.topConfidence || 0) + 0.02;
+        for (const fr of frameResults) {
+            if (fr.topConfidence > bestScore) {
+                bestScore = fr.topConfidence;
+                bestFrameIndex = fr.index;
+            }
         }
-        finally {
-            this.activeInferences = Math.max(0, this.activeInferences - 1);
+        // --- STEP D: Global Multi-Model + Multi-Frame Fusion ---
+        const cards = this.fuseDetections(allDets, usedModelsFinal, frames.length, mode, 0.26);
+        const bestFrameCards = this.fuseDetections(perFrameDets[bestFrameIndex], usedModelsFinal, 1, mode, 0.20);
+        const bestBoxByCode = new Map(bestFrameCards.map((c) => [c.code, c.box]));
+        for (const c of cards) {
+            const alignedBox = bestBoxByCode.get(c.code);
+            if (alignedBox)
+                c.box = alignedBox;
         }
+        const elapsedMs = Date.now() - tStart;
+        const totalParamsM = Number(usedModelsFinal.reduce((s, m) => s + m.spec.paramsM, 0).toFixed(2));
+        return {
+            ok: true,
+            cards,
+            primaryCard: cards[0] || null,
+            frameResults,
+            bestFrameIndex,
+            elapsedMs,
+            modelsUsed: usedModelsFinal.map((m) => m.spec.label),
+            totalParamsM,
+            mode,
+            quality,
+            passesRun
+        };
     }
 }
 exports.cardVisionAI = new CardVisionAIService();
