@@ -8,22 +8,14 @@ const fs_1 = __importDefault(require("fs"));
 const path_1 = __importDefault(require("path"));
 const cardVisionAI_1 = require("./cardVisionAI");
 const GEMINI_CHAINS = {
-    // G-Nhanh: Gemini 2.5 Flash High-Res (0-Think + 1476 vision tokens + soi chân dung J/Q/K) ~1.5-2.2s
+    // G-Nhanh: ưu tiên model ổn định + đua song song có trễ khi giờ cao điểm Google 503/lag
     'gemini-lite': [
         {
             id: 'gemini-2.5-flash',
             label: 'Gemini 2.5 High-Res',
             thinkingConfig: { thinkingBudget: 0 },
-            mediaResolution: 'MEDIA_RESOLUTION_HIGH',
+            supportsMediaRes: true,
             maxOutputTokens: 180
-        },
-        {
-            id: 'gemini-3-flash-preview',
-            label: 'Gemini 3 Flash (Dự phòng)',
-            thinkingConfig: { thinkingLevel: 'low' },
-            mediaResolution: 'MEDIA_RESOLUTION_HIGH',
-            maxOutputTokens: 240,
-            isFallback: true
         },
         {
             id: 'gemini-3.5-flash-lite',
@@ -31,22 +23,30 @@ const GEMINI_CHAINS = {
             thinkingConfig: { thinkingLevel: 'minimal' },
             maxOutputTokens: 180,
             isFallback: true
+        },
+        {
+            id: 'gemini-3-flash-preview',
+            label: 'Gemini 3 Flash (Dự phòng)',
+            thinkingConfig: { thinkingLevel: 'minimal' },
+            supportsMediaRes: true,
+            maxOutputTokens: 220,
+            isFallback: true
         }
     ],
-    // G-Chuẩn: Gemini 3 Flash High-Res (đã đo 1.54-2.6s, tách riêng hạn mức RPM với 2.5 Flash, chuyên trị J/Q/K mờ/nghiêng/che góc!)
+    // G-Chuẩn: Gemini 3 Flash (chuyên J/Q/K) -> tự đua dự phòng 2.5 Flash & 3.5 Lite sau 2.2s nếu Google quá tải!
     'gemini-flash': [
         {
             id: 'gemini-3-flash-preview',
             label: 'Gemini 3 High-Res',
             thinkingConfig: { thinkingLevel: 'low' },
-            mediaResolution: 'MEDIA_RESOLUTION_HIGH',
-            maxOutputTokens: 320
+            supportsMediaRes: true,
+            maxOutputTokens: 300
         },
         {
             id: 'gemini-2.5-flash',
             label: 'Gemini 2.5 High-Res (Dự phòng)',
             thinkingConfig: { thinkingBudget: 0 },
-            mediaResolution: 'MEDIA_RESOLUTION_HIGH',
+            supportsMediaRes: true,
             maxOutputTokens: 200,
             isFallback: true
         },
@@ -54,7 +54,7 @@ const GEMINI_CHAINS = {
             id: 'gemini-3.5-flash-lite',
             label: 'Gemini 3.5 Lite (Dự phòng)',
             thinkingConfig: { thinkingLevel: 'low' },
-            maxOutputTokens: 240,
+            maxOutputTokens: 220,
             isFallback: true
         }
     ]
@@ -104,10 +104,14 @@ const PORTRAIT_RANK_MAP = {
     k: 'K'
 };
 const VALID_RANKS = new Set(['A', '2', '3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K']);
-// Ngưỡng tin cậy tối thiểu để lọc các lượt đoán bừa khi ảnh quá mờ/không rõ lá bài
 const MIN_GEMINI_CONFIDENCE = 0.72;
+// Circuit-Breaker: tạm cách ly model vừa bị 503/429/timeout 60 giây để các lượt chụp sau bỏ qua ngay trong 0ms!
+const MODEL_COOLDOWN_MS = 60_000;
+// Trần cứng toàn bộ yêu cầu Gemini <= 6.5s (tuyệt đối không để vượt 14s bị trình duyệt hủy!)
+const TOTAL_GEMINI_BUDGET_MS = 6500;
+// Đua song song có trễ (Staggered Hedge): sau 2.2s chưa thấy model chính trả lời thì tự phóng model dự phòng song song!
+const HEDGE_DELAY_MS = 2200;
 function getConfigFilePath() {
-    // Persists inside server/data/* which is preserved across VPS deploys (--exclude="server/data/*")
     return path_1.default.resolve(__dirname, '../../data/ai_config.json');
 }
 function maskApiKey(key) {
@@ -137,7 +141,6 @@ function normalizeRank(raw) {
     if (!raw || typeof raw !== 'string')
         return null;
     let s = raw.trim().toUpperCase().replace(/[^0-9AJQKT]/g, '');
-    // Model đôi khi điền nguyên "QS" vào trường corner -> tách lấy rank "Q"
     if (s.length >= 2 && /[SCDH]$/.test(s) && VALID_RANKS.has(s.slice(0, -1))) {
         s = s.slice(0, -1);
     }
@@ -160,6 +163,7 @@ class GeminiCardVisionService {
     sharp = null;
     cachedFileKey = null;
     cachedMtimeMs = -1;
+    modelCooldownUntil = new Map();
     getSharp() {
         if (!this.sharp) {
             try {
@@ -170,6 +174,16 @@ class GeminiCardVisionService {
             }
         }
         return this.sharp;
+    }
+    isCoolingDown(modelId) {
+        const until = this.modelCooldownUntil.get(modelId) || 0;
+        return until > Date.now();
+    }
+    markUnhealthy(modelId) {
+        this.modelCooldownUntil.set(modelId, Date.now() + MODEL_COOLDOWN_MS);
+    }
+    markHealthy(modelId) {
+        this.modelCooldownUntil.delete(modelId);
     }
     readFileApiKey() {
         const cfgPath = getConfigFilePath();
@@ -215,6 +229,7 @@ class GeminiCardVisionService {
         };
         fs_1.default.writeFileSync(cfgPath, JSON.stringify(payload, null, 2), { encoding: 'utf-8', mode: 0o600 });
         this.cachedFileKey = clean;
+        this.modelCooldownUntil.clear();
         try {
             this.cachedMtimeMs = fs_1.default.statSync(cfgPath).mtimeMs;
         }
@@ -235,32 +250,103 @@ class GeminiCardVisionService {
             }
         };
     }
-    /**
-     * Giữ nguyên JPEG sắc nét <=768px từ trình duyệt (0% nén lại lần 2 -> không làm bết chữ J/Q/K và chấm chất!).
-     * Chỉ resize/chuyển JPEG 4:4:4 Q92 khi ảnh vượt quá maxSide hoặc là PNG/WebP tải lên.
-     */
     async prepareFrameForGemini(rawBase64, maxSide) {
         const { b64 } = stripDataUrlPrefix(rawBase64);
         const sharpLib = this.getSharp();
         if (!sharpLib)
-            return b64;
+            return { b64, maxDim: 512 };
         try {
             const buf = Buffer.from(b64, 'base64');
             const meta = await sharpLib(buf).metadata();
             const w = meta?.width || 0;
             const h = meta?.height || 0;
-            if (meta?.format === 'jpeg' && w > 0 && h > 0 && Math.max(w, h) <= maxSide && buf.length <= 280_000) {
-                return b64;
+            const maxDim = Math.max(w, h);
+            if (meta?.format === 'jpeg' && maxDim > 0 && maxDim <= maxSide && buf.length <= 280_000) {
+                return { b64, maxDim };
             }
             const out = await sharpLib(buf)
                 .removeAlpha()
                 .resize(maxSide, maxSide, { fit: 'inside', withoutEnlargement: true })
                 .jpeg({ quality: 92, chromaSubsampling: '4:4:4', mozjpeg: false })
                 .toBuffer();
-            return out.toString('base64');
+            return { b64: out.toString('base64'), maxDim: Math.min(maxDim || maxSide, maxSide) };
         }
         catch {
-            return b64;
+            return { b64, maxDim: 512 };
+        }
+    }
+    async invokeSingleModel(candidate, key, targetB64, promptText, mode, mediaResolution, timeoutMs, externalSignal) {
+        const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(candidate.id)}:generateContent?key=${encodeURIComponent(key)}`;
+        const controller = new AbortController();
+        const onExtAbort = () => controller.abort();
+        if (externalSignal) {
+            if (externalSignal.aborted)
+                controller.abort();
+            else
+                externalSignal.addEventListener('abort', onExtAbort, { once: true });
+        }
+        const timeoutId = setTimeout(() => controller.abort(), Math.max(1200, timeoutMs));
+        const genCfg = {
+            temperature: 0,
+            maxOutputTokens: mode === 'full' ? Math.max(180, candidate.maxOutputTokens) : candidate.maxOutputTokens,
+            responseMimeType: 'application/json',
+            thinkingConfig: candidate.thinkingConfig
+        };
+        const mediaResUsed = candidate.supportsMediaRes ? mediaResolution : 'default';
+        if (candidate.supportsMediaRes) {
+            genCfg.mediaResolution = mediaResolution;
+        }
+        try {
+            const response = await fetch(endpoint, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                signal: controller.signal,
+                body: JSON.stringify({
+                    contents: [
+                        {
+                            role: 'user',
+                            parts: [
+                                { inlineData: { mimeType: 'image/jpeg', data: targetB64 } },
+                                { text: promptText }
+                            ]
+                        }
+                    ],
+                    generationConfig: genCfg
+                })
+            });
+            if (response.ok) {
+                const apiResp = await response.json();
+                this.markHealthy(candidate.id);
+                return { apiResp, modelInfo: candidate, mediaResUsed };
+            }
+            const errBody = await response.text().catch(() => '');
+            if (response.status === 401 || response.status === 403) {
+                const authErr = new Error(`Gemini API Key không hợp lệ hoặc bị từ chối (${response.status}).`);
+                authErr.isAuthError = true;
+                throw authErr;
+            }
+            if (response.status === 429 || response.status === 503 || response.status >= 500) {
+                this.markUnhealthy(candidate.id);
+            }
+            const err = new Error(`Gemini ${candidate.id} (${response.status}): ${errBody.slice(0, 100)}`);
+            err.status = response.status;
+            throw err;
+        }
+        catch (err) {
+            if (err?.isAuthError)
+                throw err;
+            if (err?.name === 'AbortError') {
+                if (!externalSignal?.aborted) {
+                    this.markUnhealthy(candidate.id);
+                }
+                throw new Error(`Gemini ${candidate.id} phản hồi quá chậm (>${(timeoutMs / 1000).toFixed(1)}s).`);
+            }
+            throw err;
+        }
+        finally {
+            clearTimeout(timeoutId);
+            if (externalSignal)
+                externalSignal.removeEventListener('abort', onExtAbort);
         }
     }
     async detectCards(req, preset = 'gemini-lite') {
@@ -274,12 +360,16 @@ class GeminiCardVisionService {
         if (frames.length === 0) {
             throw new Error('Không có hình ảnh nào được gửi lên.');
         }
-        const attemptChain = GEMINI_CHAINS[preset] || GEMINI_CHAINS['gemini-lite'];
+        const baseChain = GEMINI_CHAINS[preset] || GEMINI_CHAINS['gemini-lite'];
+        // Circuit-Breaker: đẩy model khỏe lên đầu, model vừa 503/429/timeout xuống cuối để không ngồi chờ chết 8s!
+        const healthy = baseChain.filter((m) => !this.isCoolingDown(m.id));
+        const cooling = baseChain.filter((m) => this.isCoolingDown(m.id));
+        const orderedChain = [...healthy, ...cooling];
         const centerIdx = frames.length === 3 ? 1 : 0;
-        // Cố ý CHỈ gửi duy nhất 1 khung chính tại thời điểm bấm (T=0ms) -> KHÔNG trộn T-180ms dễ dính lá bài cũ!
         const maxSide = mode === 'full' ? 1024 : 768;
-        const targetB64 = await this.prepareFrameForGemini(frames[centerIdx], maxSide);
-        // Không chèn ví dụ mã bài cụ thể; bổ sung quy tắc chuyên biệt nhận diện nét chữ + chân dung J vs Q vs K!
+        const { b64: targetB64, maxDim } = await this.prepareFrameForGemini(frames[centerIdx], maxSide);
+        // Ảnh nhỏ <=480px (như 301x300px) dùng MEDIA_RESOLUTION_MEDIUM (~700 tok, nhanh hơn hẳn mà vẫn rõ); ảnh lớn >480px dùng HIGH!
+        const adaptiveMediaRes = maxDim <= 480 ? 'MEDIA_RESOLUTION_MEDIUM' : 'MEDIA_RESOLUTION_HIGH';
         const promptText = mode === 'full'
             ? [
                 'Identify every clearly readable playing card face in this image (any rotation 0-360 deg).',
@@ -300,79 +390,92 @@ class GeminiCardVisionService {
                 'If NO playing card face is clearly readable (empty table, hand only, card back, or too blurry to be sure), set readable=false and card="NONE". NEVER guess randomly.',
                 'Return ONLY a single JSON object (NOT an array): {"readable":boolean,"corner":"RANK_OR_EMPTY","portrait":"none|jack_clean_shaven|queen_woman_rose|king_bearded_crown","suit_shape":"spades|clubs|diamonds|hearts|none","pips":0,"card":"<RANK><S|C|D|H> or NONE","conf":0.0}'
             ].join(' ');
-        let apiResp = null;
-        let modelInfo = attemptChain[0];
-        let lastErr = null;
-        let hitRateLimit = false;
-        for (let attemptIdx = 0; attemptIdx < attemptChain.length; attemptIdx++) {
-            const candidate = attemptChain[attemptIdx];
-            const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(candidate.id)}:generateContent?key=${encodeURIComponent(key)}`;
-            const controller = new AbortController();
-            const timeoutMs = attemptIdx === 0 ? (preset === 'gemini-flash' ? 8000 : 6500) : 8000;
-            const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-            const genCfg = {
-                temperature: 0,
-                maxOutputTokens: mode === 'full' ? Math.max(180, candidate.maxOutputTokens) : candidate.maxOutputTokens,
-                responseMimeType: 'application/json',
-                thinkingConfig: candidate.thinkingConfig
+        // Đua song song có trễ (Staggered Hedge) trong trần cứng TOTAL_GEMINI_BUDGET_MS (6.5s) -> KHÔNG BAO GIỜ bị treo >14s!
+        const deadlineAt = tStart + TOTAL_GEMINI_BUDGET_MS;
+        const raceCancel = new AbortController();
+        const winner = await new Promise((resolve, reject) => {
+            let settled = false;
+            let launched = 0;
+            let failed = 0;
+            let lastErr = null;
+            let saw429 = false;
+            const hedgeTimers = [];
+            const finishOk = (res) => {
+                if (settled)
+                    return;
+                settled = true;
+                hedgeTimers.forEach((t) => clearTimeout(t));
+                raceCancel.abort();
+                resolve(res);
             };
-            // Bật độ phân giải thị giác cao (1476 vision tokens thay vì 258) -> tăng vượt bậc độ nét nét chữ J/Q/K và chi tiết chân dung!
-            if (candidate.mediaResolution) {
-                genCfg.mediaResolution = candidate.mediaResolution;
-            }
-            try {
-                const response = await fetch(endpoint, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    signal: controller.signal,
-                    body: JSON.stringify({
-                        contents: [
-                            {
-                                role: 'user',
-                                parts: [
-                                    { inlineData: { mimeType: 'image/jpeg', data: targetB64 } },
-                                    { text: promptText }
-                                ]
-                            }
-                        ],
-                        generationConfig: genCfg
-                    })
-                });
-                if (response.ok) {
-                    apiResp = await response.json();
-                    modelInfo = candidate;
-                    break;
-                }
-                const errBody = await response.text().catch(() => '');
-                if (response.status === 401 || response.status === 403) {
-                    throw new Error(`Gemini API Key không hợp lệ hoặc bị từ chối (${response.status}).`);
-                }
-                if (response.status === 429) {
-                    hitRateLimit = true;
-                    if (attemptIdx === attemptChain.length - 1) {
-                        throw new Error('Gemini API chạm giới hạn tần suất Free Tier (429). Chuyển sang chế độ Lai (Local+Gemini) hoặc chờ vài giây.');
+            const finishErr = (err) => {
+                if (settled)
+                    return;
+                settled = true;
+                hedgeTimers.forEach((t) => clearTimeout(t));
+                raceCancel.abort();
+                reject(err);
+            };
+            const launchIndex = (idx) => {
+                if (settled || idx >= orderedChain.length)
+                    return;
+                const remain = deadlineAt - Date.now();
+                if (remain < 1000) {
+                    if (failed >= launched) {
+                        finishErr(lastErr || new Error('Gemini quá tải giờ cao điểm (>6.5s).'));
                     }
+                    return;
                 }
-                lastErr = new Error(`Gemini ${candidate.id} (${response.status}): ${errBody.slice(0, 120)}`);
+                launched++;
+                const spec = orderedChain[idx];
+                this.invokeSingleModel(spec, key, targetB64, promptText, mode, adaptiveMediaRes, remain, raceCancel.signal)
+                    .then(finishOk)
+                    .catch((err) => {
+                    if (settled)
+                        return;
+                    if (err?.isAuthError) {
+                        finishErr(err);
+                        return;
+                    }
+                    failed++;
+                    if (err?.status === 429)
+                        saw429 = true;
+                    lastErr = err;
+                    // Nếu model đang chạy lỗi ngay lập tức (503/429), phóng ngay model tiếp theo nếu chưa phóng!
+                    if (launched < orderedChain.length && Date.now() < deadlineAt - 1000) {
+                        launchIndex(launched);
+                    }
+                    else if (failed >= launched) {
+                        finishErr(saw429
+                            ? new Error('Gemini API chạm giới hạn tần suất Free Tier (429).')
+                            : (lastErr || new Error('Gemini API tạm thời quá tải (503).')));
+                    }
+                });
+            };
+            // Phóng ngay ứng viên khỏe nhất #0 tại t=0ms
+            launchIndex(0);
+            // Nếu sau 2.2s chưa có phản hồi -> phóng song song ứng viên #1 (Staggered Hedge)
+            if (orderedChain.length > 1) {
+                hedgeTimers.push(setTimeout(() => {
+                    if (!settled && launched < 2)
+                        launchIndex(1);
+                }, HEDGE_DELAY_MS));
             }
-            catch (err) {
-                if (err?.message?.includes('không hợp lệ') || err?.message?.includes('bị từ chối') || err?.message?.includes('429')) {
-                    throw err;
+            // Nếu sau 4.0s vẫn chưa ai trả lời -> phóng nốt ứng viên #2 trong 2.5s cuối
+            if (orderedChain.length > 2) {
+                hedgeTimers.push(setTimeout(() => {
+                    if (!settled && launched < 3)
+                        launchIndex(2);
+                }, HEDGE_DELAY_MS + 1800));
+            }
+            // Hard deadline guard 6.6s
+            hedgeTimers.push(setTimeout(() => {
+                if (!settled) {
+                    finishErr(lastErr || new Error('Gemini phản hồi quá chậm (>6.5s) do quá tải.'));
                 }
-                lastErr = err?.name === 'AbortError'
-                    ? new Error(`Gemini ${candidate.id} phản hồi quá chậm (>${(timeoutMs / 1000).toFixed(1)}s).`)
-                    : err;
-            }
-            finally {
-                clearTimeout(timeoutId);
-            }
-        }
-        if (!apiResp) {
-            if (hitRateLimit) {
-                throw new Error('Gemini API chạm giới hạn tần suất Free Tier (429). Chuyển sang chế độ Lai (Local+Gemini) hoặc chờ vài giây.');
-            }
-            throw lastErr || new Error('Không thể kết nối tới Gemini API lúc này.');
-        }
+            }, TOTAL_GEMINI_BUDGET_MS + 150));
+        });
+        const { apiResp, modelInfo, mediaResUsed } = winner;
         const rawText = apiResp?.candidates?.[0]?.content?.parts
             ?.map((p) => (typeof p?.text === 'string' ? p.text : ''))
             .join('') || '';
@@ -384,7 +487,6 @@ class GeminiCardVisionService {
         try {
             const cleaned = rawText.replace(/```json|```/gi, '').trim();
             const rawObj = JSON.parse(cleaned);
-            // Cố ý giải bọc mảng [ { ... } ] nếu Gemini tự bọc JSON object trong array (tránh bỏ sót thành Trống!)
             const obj = Array.isArray(rawObj) ? (rawObj[0] || {}) : rawObj;
             if (typeof obj?.conf === 'number' && Number.isFinite(obj.conf)) {
                 parsedConf = Math.max(0, Math.min(0.99, obj.conf));
@@ -409,7 +511,6 @@ class GeminiCardVisionService {
                 const cornerRank = typeof obj?.corner === 'string' ? normalizeRank(obj.corner) : null;
                 const portraitKey = typeof obj?.portrait === 'string' ? obj.portrait.trim().toLowerCase() : '';
                 const portraitRank = PORTRAIT_RANK_MAP[portraitKey] || null;
-                // Đối chiếu nhất quán giữa nét chữ góc, chân dung J/Q/K và hình chất
                 if (!code) {
                     const inferredRank = cornerRank || portraitRank;
                     if (inferredRank && visualSuit) {
@@ -419,7 +520,6 @@ class GeminiCardVisionService {
                 else {
                     let codeRank = code.slice(0, -1);
                     let codeSuit = code.slice(-1);
-                    // Nếu góc chữ bị che/trống nhưng chân dung rõ ràng là J/Q/K và lệch với rank chốt -> ưu tiên chân dung
                     if (!cornerRank && portraitRank && (codeRank === 'J' || codeRank === 'Q' || codeRank === 'K') && codeRank !== portraitRank) {
                         codeRank = portraitRank;
                     }
@@ -479,7 +579,7 @@ class GeminiCardVisionService {
             topConfidence: idx === centerIdx ? (cards[0]?.confidence || 0) : 0,
             elapsedMs: idx === centerIdx ? elapsedMs : 0
         }));
-        const resTag = modelInfo.mediaResolution === 'MEDIA_RESOLUTION_HIGH' ? 'hi-res:' : '';
+        const resTag = mediaResUsed === 'MEDIA_RESOLUTION_HIGH' ? 'hi-res:' : (mediaResUsed === 'MEDIA_RESOLUTION_MEDIUM' ? 'med-res:' : '');
         const passTag = `${modelInfo.isFallback ? 'FALLBACK:' : ''}${resTag}${modelInfo.id}:t=${thoughtsTokens}${rejectedLowConf ? ':low_conf_filtered' : ''}`;
         return {
             ok: true,

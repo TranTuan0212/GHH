@@ -150,8 +150,25 @@ exports.aiRouter.post('/detect-cards', auth_1.authMiddleware, aiLabMiddleware, a
             confThreshold: typeof confThreshold === 'number' ? confThreshold : undefined
         };
         if (engine === 'gemini-lite' || engine === 'gemini-flash') {
-            const result = await geminiCardVision_1.geminiCardVision.detectCards(reqOpts, engine);
-            return res.json(result);
+            try {
+                const result = await geminiCardVision_1.geminiCardVision.detectCards(reqOpts, engine);
+                return res.json(result);
+            }
+            catch (gemErr) {
+                const msg = gemErr?.message || '';
+                const isConfigOrAuthErr = msg.includes('Chưa nhập Gemini') || msg.includes('không hợp lệ') || msg.includes('bị từ chối');
+                // Khi Google quá tải giờ cao điểm (503 / 429 / timeout >6.5s) -> tự cứu tức thì bằng cụm 3-AI Local V2 thay vì trả Trống!
+                if (!isConfigOrAuthErr && cardVisionAI_1.cardVisionAI.getStatus().ready) {
+                    console.warn('[Gemini -> Local V2 Rescue]', msg);
+                    const localRescue = await cardVisionAI_1.cardVisionAI.detectCards(reqOpts);
+                    return res.json({
+                        ...localRescue,
+                        modelsUsed: ['Local V2 cứu (Gemini bận)', ...localRescue.modelsUsed],
+                        passesRun: ['local_rescue_from_gemini', ...localRescue.passesRun]
+                    });
+                }
+                throw gemErr;
+            }
         }
         if (engine === 'hybrid') {
             const localReady = cardVisionAI_1.cardVisionAI.getStatus().ready;

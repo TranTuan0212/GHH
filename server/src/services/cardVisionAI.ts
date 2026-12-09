@@ -115,9 +115,9 @@ const MODEL_SPECS: ModelSpec[] = [
   {
     id: 'yolov8l',
     filename: 'yolov8l_cards.onnx',
-    label: 'YOLOv8l 43.7M',
+    label: 'YOLOv8l V2 43.7M',
     paramsM: 43.65,
-    weight: 1.30,
+    weight: 1.45,
     minBytes: 30_000_000,
     fastEligible: false
   },
@@ -1136,21 +1136,39 @@ class CardVisionAIService {
         prelim = this.fuseDetections(perFrameDets[centerIdx], getUsedModels(), 1, 'sniper', 0.25);
       }
 
-      // Escalate to YOLOv8l ONLY if grids found a candidate with 1-model vote or low confidence in Ultra mode!
+      // Escalate to YOLOv8l V2:
+      // 1) Confirm when grids found a weak/1-model candidate
+      // 2) Rescue when BOTH fast models (LGD3 + LGD4) missed completely (e.g. steep lying -50..-64° cards, bent cards, 55% glare)!
       if (
         heavyModels.length > 0 &&
-        prelim.length > 0 &&
         !isFastConsensusLock(prelim) &&
-        (!ranModelIds.has(heavyModels[0].spec.id) || prelim[0].votes < 2)
+        (prelim.length === 0 || !ranModelIds.has(heavyModels[0].spec.id) || prelim[0].votes < 2)
       ) {
-        const targetGrid = winningMode === 'grid45' && grid45Tensor ? grid45Tensor : grid0Tensor;
-        if (targetGrid) {
+        if (prelim.length === 0) {
           heavyModels.forEach((m) => ranModelIds.add(m.spec.id));
-          passesRun.push('sniper:heavy_confirm');
-          const detsGH = await this.runModelsOn2x2Grid(heavyModels, targetGrid, confThreshold, centerIdx, 'gh');
-          allDets.push(...detsGH);
-          perFrameDets[centerIdx].push(...detsGH);
+          passesRun.push('sniper:v2_heavy_rescue_nat');
+          const detsNatH = await this.runModelsOnTensor(heavyModels, prepNat, confThreshold, centerIdx, 'nat1x_h_rescue');
+          allDets.push(...detsNatH);
+          perFrameDets[centerIdx].push(...detsNatH);
           prelim = this.fuseDetections(perFrameDets[centerIdx], getUsedModels(), 1, 'sniper', 0.25);
+
+          if (prelim.length === 0 && grid0Tensor) {
+            passesRun.push('sniper:v2_heavy_rescue_g0');
+            const detsG0H = await this.runModelsOn2x2Grid(heavyModels, grid0Tensor, confThreshold, centerIdx, 'g0_h_rescue');
+            allDets.push(...detsG0H);
+            perFrameDets[centerIdx].push(...detsG0H);
+            prelim = this.fuseDetections(perFrameDets[centerIdx], getUsedModels(), 1, 'sniper', 0.25);
+          }
+        } else {
+          const targetGrid = winningMode === 'grid45' && grid45Tensor ? grid45Tensor : grid0Tensor;
+          if (targetGrid) {
+            heavyModels.forEach((m) => ranModelIds.add(m.spec.id));
+            passesRun.push('sniper:heavy_confirm');
+            const detsGH = await this.runModelsOn2x2Grid(heavyModels, targetGrid, confThreshold, centerIdx, 'gh');
+            allDets.push(...detsGH);
+            perFrameDets[centerIdx].push(...detsGH);
+            prelim = this.fuseDetections(perFrameDets[centerIdx], getUsedModels(), 1, 'sniper', 0.25);
+          }
         }
       }
 
