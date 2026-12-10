@@ -142,26 +142,48 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
     speed: number;
     scheduledAt: number;
     triggered?: boolean;
+    lastNudgeAt?: number;
   }
   const [scheduledSlow, setScheduledSlow] = useState<ScheduledSlow | null>(null);
   const scheduledSlowRef = useRef<ScheduledSlow | null>(null);
+  const switchToSlowAtTimeRef = useRef<(targetTime: number, speed: number) => void>(() => {});
   const [autoSlowSpeed, setAutoSlowSpeed] = useState<number>(0.25);
 
-  // Tự động kích hoạt Slow-Mo tại mốc hẹn (Auto-trigger nhanh, tối đa 1.0s)
+  // Tự động kích hoạt Slow-Mo tại mốc hẹn:
+  // - Khi mạng mượt: kích hoạt nhanh sau 0.4s ngay khi buffer nạp tới mốc (y như Server 1).
+  // - Khi mạng lag: giữ mốc hẹn & chờ tối đa 3.0s (kèm nhắc nhẹ HLS tải đúng mốc hẹn) để không nhảy vào vùng rỗng gây mất đoạn tua.
   useEffect(() => {
     const timer = setInterval(() => {
       if (scheduledSlowRef.current && isLiveRef.current) {
         const sched = scheduledSlowRef.current;
         if (!sched.triggered) {
-          const elapsedSec = (Date.now() - sched.scheduledAt) / 1000;
+          const now = Date.now();
+          const elapsedSec = (now - sched.scheduledAt) / 1000;
           const b = replayVideoRef.current?.buffered;
-          const lastHlsEnd = (b && b.length > 0) ? b.end(b.length - 1) : 0;
-          if ((elapsedSec >= 0.4 && lastHlsEnd >= sched.targetTime) || elapsedSec >= 1.0) {
+          let lastHlsEnd = 0;
+          let targetReady = false;
+          if (b && b.length > 0) {
+            lastHlsEnd = b.end(b.length - 1);
+            for (let i = 0; i < b.length; i++) {
+              if (b.start(i) <= sched.targetTime + 0.15 && b.end(i) >= sched.targetTime - 0.15) {
+                targetReady = true;
+                break;
+              }
+            }
+          }
+          if ((elapsedSec >= 0.4 && (targetReady || lastHlsEnd >= sched.targetTime)) || elapsedSec >= 3.0) {
             console.log('[LivePlayer] 🎯 Tự động kích hoạt Slow tại mốc hẹn:', sched);
             sched.triggered = true;
             setScheduledSlow({ ...sched, triggered: true });
             const jumpTime = Math.max(0, sched.targetTime - 0.1);
-            switchToSlowAtTime(jumpTime, sched.speed);
+            switchToSlowAtTimeRef.current(jumpTime, sched.speed);
+          } else if (elapsedSec >= 1.2 && !targetReady && hlsRef.current && (!sched.lastNudgeAt || now - sched.lastNudgeAt >= 1500)) {
+            // Khi mạng đang lag làm HLS chưa kịp tải tới mốc hẹn -> nhắc nhẹ hls.js nạp đúng từ mốc hẹn
+            sched.lastNudgeAt = now;
+            try {
+              hlsRef.current.config.liveMaxLatencyDuration = 86400;
+              hlsRef.current.startLoad(Math.max(0, sched.targetTime - 1.5));
+            } catch {}
           }
         }
       }
@@ -1213,7 +1235,8 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
               track.onended = () => {
                 console.log('[LivePlayer] WebRTC video track ended');
                 setHasLiveFrame(false);
-                if (isLiveRef.current && replayVideoRef.current) {
+                const hasPendingSchedule = Boolean(scheduledSlowRef.current && !scheduledSlowRef.current.triggered);
+                if (isLiveRef.current && replayVideoRef.current && !hasPendingSchedule) {
                   const rv = replayVideoRef.current;
                   rv.muted = isMuted;
                   rv.playbackRate = 1.0;
@@ -1255,7 +1278,8 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
 
           const resumeHlsFallbackIfLive = () => {
             setHasLiveFrame(false);
-            if (isLiveRef.current && replayVideoRef.current) {
+            const hasPendingSchedule = Boolean(scheduledSlowRef.current && !scheduledSlowRef.current.triggered);
+            if (isLiveRef.current && replayVideoRef.current && !hasPendingSchedule) {
               const rv = replayVideoRef.current;
               rv.muted = isMuted;
               rv.playbackRate = 1.0;
@@ -1358,17 +1382,20 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
           replayVideoRef.current.pause();
         }
       } else if (replayVideoRef.current) {
-        // Fallback: nếu không có WebRTC, HLS phát trực tiếp tại live edge
-        const video = replayVideoRef.current;
-        video.muted = isMuted;
-        video.playbackRate = 1.0;
-        if (video.seekable.length > 0) {
-          const end = video.seekable.end(video.seekable.length - 1);
-          if (video.currentTime < end - 2 || video.currentTime === 0) {
-            video.currentTime = Math.max(0, end - 0.8);
+        // Fallback: nếu không có WebRTC, HLS phát trực tiếp tại live edge (trừ khi đang chờ kích hoạt mốc Hẹn Slow)
+        const hasPendingSchedule = Boolean(scheduledSlowRef.current && !scheduledSlowRef.current.triggered);
+        if (!hasPendingSchedule) {
+          const video = replayVideoRef.current;
+          video.muted = isMuted;
+          video.playbackRate = 1.0;
+          if (video.seekable.length > 0) {
+            const end = video.seekable.end(video.seekable.length - 1);
+            if (video.currentTime < end - 2 || video.currentTime === 0) {
+              video.currentTime = Math.max(0, end - 0.8);
+            }
           }
+          video.play().catch(() => {});
         }
-        video.play().catch(() => {});
       }
     } else {
       // Khi tua: Replay video tắt tiếng để tránh méo tiếng khi chạy chậm
@@ -1413,7 +1440,9 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
       }
 
       // 2. Nếu đang chạy HLS Fallback ở chế độ Live (khi WebRTC tạm ngắt), ép bám sát hlsLiveEdge
-      if (!hasLiveFrameRef.current && replayVideoRef.current) {
+      //    (KHÔNG kéo giật lên mép Live khi đang có mốc Hẹn Slow chờ kích hoạt)
+      const hasPendingSchedule = Boolean(scheduledSlowRef.current && !scheduledSlowRef.current.triggered);
+      if (!hasLiveFrameRef.current && !hasPendingSchedule && replayVideoRef.current) {
         const rv = replayVideoRef.current;
         const edge = Math.max(
           hlsLiveEdgeRef.current,
@@ -1540,11 +1569,11 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
         // Đệm 6s phía trước và giữ 20s phía sau con trỏ phát trong RAM để tua ngược 5-10s tức thì
         // RAM Buffer 3 phút (180s) cho instant rewind 0ms delay, buffer 15-30s phía trước
         // Mở rộng bộ đệm 90s - 180s nạp liên tục một mạch, loại bỏ triệt để hiện tượng đứt đoạn / lủng lỗ:
-        // Cấu hình đệm tinh gọn, bám sát Live 0.8s, giải phóng triệt để CPU và băng thông server:
-        maxBufferLength: isMobileDevice ? 4 : 6,
-        maxMaxBufferLength: isMobileDevice ? 8 : 12,
-        maxBufferSize: isMobileDevice ? (16 * 1024 * 1024) : (48 * 1024 * 1024),
-        backBufferLength: isMobileDevice ? 8 : 15,
+        // Cấu hình đệm tinh gọn nhưng giữ đủ 20-30s backBuffer để khi mạng lag không bao giờ xả mất mốc Hẹn Slow:
+        maxBufferLength: isMobileDevice ? 6 : 10,
+        maxMaxBufferLength: isMobileDevice ? 12 : 20,
+        maxBufferSize: isMobileDevice ? (24 * 1024 * 1024) : (64 * 1024 * 1024),
+        backBufferLength: isMobileDevice ? 20 : 30,
         maxBufferHole: 0.3,
         nudgeOffset: 0.1,
         nudgeMaxRetry: 5,
@@ -1679,7 +1708,13 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
           switch (data.type) {
             case Hls.ErrorTypes.NETWORK_ERROR:
               console.warn('[LivePlayer][hls.js] NETWORK_ERROR fatal -> gọi hls.startLoad() để thử tải lại playlist.');
-              hls.startLoad();
+              if (!isLiveRef.current) {
+                hls.startLoad(video.currentTime);
+              } else if (scheduledSlowRef.current && !scheduledSlowRef.current.triggered) {
+                hls.startLoad(Math.max(0, scheduledSlowRef.current.targetTime - 1.5));
+              } else {
+                hls.startLoad();
+              }
               break;
             case Hls.ErrorTypes.MEDIA_ERROR:
               console.warn('[LivePlayer][hls.js] MEDIA_ERROR fatal -> gọi hls.recoverMediaError() (thường do lỗi decode/codec).');
@@ -1703,15 +1738,22 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
           setStreamDimensions({ width: video.videoWidth, height: video.videoHeight });
         }
 
-        // Xử lý tự động cứu khi video bị khựng do lỗ hổng buffer (buffer hole)
+        // Xử lý tự động cứu khi video bị khựng do lỗ hổng buffer (buffer hole) hoặc khựng bộ giải mã GPU khi Slow-Mo
         if (ev.type === 'waiting' || ev.type === 'stalled') {
           if (!video.paused) {
             if (stallTimer) window.clearTimeout(stallTimer);
+            const delayMs = !isLiveRef.current && video.playbackRate < 1.0 ? 600 : 1000;
             stallTimer = window.setTimeout(() => {
               if (!video.paused && video.readyState < 3) {
                 if (!isLiveRef.current) {
-                  // Khi xem lại hoặc slow-motion (0.25x, 0.5x), TUYỆT ĐỐI KHÔNG nhảy cóc để không bị rớt frame
+                  // Khi xem lại hoặc slow-motion (0.1x-0.5x), TUYỆT ĐỐI KHÔNG nhảy cóc currentTime để không rớt frame,
+                  // nhưng VẪN chủ động đánh thức HLS loader + gọi lại play() để thoát kẹt GPU/buffer khi lag!
                   if (video.playbackRate < 1.0) {
+                    try {
+                      hlsRef.current?.startLoad(video.currentTime);
+                    } catch {}
+                    video.playbackRate = playbackRateRef.current;
+                    video.play().catch(() => {});
                     return;
                   }
                   // Kiểm tra xem currentTime có đang nằm trong vùng đã nạp buffer hay không;
@@ -1742,7 +1784,7 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
                   }
                 }
               }
-            }, 1000);
+            }, delayMs);
           }
         } else if (ev.type === 'playing' || ev.type === 'canplay') {
           if (stallTimer) {
@@ -2165,9 +2207,11 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
       }
       video.playbackRate = speed;
       video.muted = true;
-      const latestEdge = Math.max(hlsLiveEdge, hlsLiveEdgeRef.current);
+      const bufEnd = video.buffered.length > 0 ? video.buffered.end(video.buffered.length - 1) : 0;
+      const seekEnd = video.seekable.length > 0 ? video.seekable.end(video.seekable.length - 1) : 0;
+      const latestEdge = Math.max(hlsLiveEdge, hlsLiveEdgeRef.current, bufEnd, seekEnd);
       const start = Math.max(0, latestEdge - 180);
-      const end = Math.max(start + 0.1, latestEdge);
+      const end = Math.max(start + 0.1, latestEdge, targetTime + 0.5);
       updateFrozenTimeline({ start, end });
 
       const safeTime = Math.max(start, Math.min(end, targetTime));
@@ -2190,6 +2234,7 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
       'Bấm [🔴 VỀ LIVE] hoặc phím [Enter] để quay lại trực tiếp'
     );
   };
+  switchToSlowAtTimeRef.current = switchToSlowAtTime;
 
   // Nhảy tới mốc hẹn và phát Slow-mo
   const jumpToScheduledSlow = () => {
@@ -2203,16 +2248,19 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
   // Cắm cờ mốc hẹn Slow tự động
   const toggleScheduledSlow = (customSpeed?: number) => {
     const speed = customSpeed ?? autoSlowSpeed;
-    const latestEdge = Math.max(hlsLiveEdge, hlsLiveEdgeRef.current);
+    const rv = replayVideoRef.current;
+    const bufEnd = rv && rv.buffered.length > 0 ? rv.buffered.end(rv.buffered.length - 1) : 0;
+    const latestEdge = Math.max(hlsLiveEdge, hlsLiveEdgeRef.current, bufEnd);
     const targetTime = latestEdge > 0 ? latestEdge : currentTime;
     const item = { targetTime, speed, scheduledAt: Date.now(), triggered: false };
     scheduledSlowRef.current = item;
     setScheduledSlow(item);
 
-    // Đảm bảo Hls tiếp tục nạp
+    // Khóa liveMaxLatencyDuration và ưu tiên nạp đúng quanh mốc hẹn để không bị mất đoạn khi mạng lag
     if (hlsRef.current) {
       try {
-        (hlsRef.current as any).startLoad();
+        hlsRef.current.config.liveMaxLatencyDuration = 86400;
+        hlsRef.current.startLoad(Math.max(0, targetTime - 1.5));
         console.log(`[LivePlayer] 🎯 Đã cắm cờ mốc hẹn tự động tại ${targetTime.toFixed(2)}s`);
       } catch (err) {
         console.warn('[LivePlayer] Lỗi hls.startLoad:', err);
@@ -3245,6 +3293,9 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
                   onClick={() => {
                     scheduledSlowRef.current = null;
                     setScheduledSlow(null);
+                    if (hlsRef.current && isLiveRef.current) {
+                      hlsRef.current.config.liveMaxLatencyDuration = 3.0;
+                    }
                     showModeNotice('live', 'ĐÃ HỦY CỜ HẸN', 'Đã hủy lệnh tự động quay chậm', '');
                   }}
                   className="px-1.5 py-1 rounded-full text-[11px] font-bold text-slate-400 hover:text-red-400 transition-all"
@@ -4035,13 +4086,16 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
                     className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl font-bold text-xs shadow-2xl backdrop-blur-md border bg-cyan-500 text-slate-950 border-cyan-300 ring-2 ring-cyan-400/50 animate-pulse"
                   >
                     <span>⏳</span>
-                    <span>ĐANG HẸN SLOW {scheduledSlow.speed}x (Tự động sau 3s)</span>
+                    <span>ĐANG HẸN SLOW {scheduledSlow.speed}x (Tự động sau ~1s)</span>
                   </div>
                   <button
                     type="button"
                     onClick={() => {
                       scheduledSlowRef.current = null;
                       setScheduledSlow(null);
+                      if (hlsRef.current && isLiveRef.current) {
+                        hlsRef.current.config.liveMaxLatencyDuration = 3.0;
+                      }
                       showModeNotice('live', 'ĐÃ HỦY CỜ HẸN', 'Đã hủy lệnh tự động quay chậm', '');
                     }}
                     className="p-1.5 rounded-xl bg-slate-900/90 text-slate-400 hover:text-red-400 border border-white/20 transition-all text-xs font-bold"
