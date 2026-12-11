@@ -212,14 +212,14 @@ public class CameraManager: NSObject, ObservableObject {
         BitratePreset(mbps: 10, label: "10 Mbps - Cực nét"),
         BitratePreset(mbps: 12, label: "12 Mbps - Wi-Fi mạnh")
     ]
-    public static let defaultBitrateMbps = 8
+    public static let defaultBitrateMbps = 6
     private static let minBitrateRatio = 0.30
     private static let bitrateDefaultsKey = "SloMoLive.streamBitrateMbps"
     private static let adaptiveDefaultsKey = "SloMoLive.streamAdaptiveBitrate"
 
     @Published public private(set) var selectedResolution: ResolutionPreset = {
         let saved = UserDefaults.standard.string(forKey: CameraManager.resolutionDefaultsKey) ?? ""
-        return ResolutionPreset(rawValue: saved) ?? .p1080_120
+        return ResolutionPreset(rawValue: saved) ?? .p720_120
     }()
 
     @Published public private(set) var selectedQuality: Float = {
@@ -739,6 +739,18 @@ public class CameraManager: NSObject, ObservableObject {
             }
         @unknown default:
             completion?(false)
+        }
+    }
+
+    /// Tắt hẳn phiên camera 120fps & cảm biến chuyển động khi đăng xuất / về màn MB / ẩn xuống nền để chống nóng máy
+    public func stopCameraSession() {
+        pauseMotionUpdates()
+        sessionQueue.async { [weak self] in
+            guard let self = self else { return }
+            if self.captureSession.isRunning {
+                self.captureSession.stopRunning()
+                print("[CameraManager] ❄️ Đã tắt captureSession khi rời màn Live (giảm nhiệt độ & pin)")
+            }
         }
     }
 
