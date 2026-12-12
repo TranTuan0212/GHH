@@ -1289,19 +1289,39 @@ class VoiceSessionProcessor:
         win_dur_sec = len(seg_clean) / float(SAMPLE_RATE_16K)
         stable_cutoff_sec = win_dur_sec if is_final_pause else max(0.0, win_dur_sec - 0.28)
 
-        # Window contains prior committed speech if our last committed word ended at or after (win_start - 60ms)
+        # Per-room dynamic card map (built-in 14 cards + user-saved custom homophones on Server1)
+        active_word_map = self.models.get_room_word_map(self.room_id)
+
+        # Window contains prior committed speech only if recent context actually pulled win_start
+        # backward across previously committed samples. Never skip dec.words[0] when it is
+        # already a brand-new word starting past the prior emitted word!
         window_has_prior_commit = (
             not force_isolated
+            and has_recent_context
             and self._last_emitted_end_sample > 0
+            and self._committed_until_sample > (win_start + int(SAMPLE_RATE_16K * 0.02))
             and self._last_emitted_end_sample >= (win_start - int(SAMPLE_RATE_16K * 0.06))
         )
+        token0_is_prior_commit = False
+        if window_has_prior_commit and dec.words and dec.words[0].start_sec <= 0.02:
+            tok0 = dec.words[0]
+            prev_info = self._last_emitted_word_info
+            tok0_same_card = (
+                prev_info is not None
+                and active_word_map.get(tok0.word) == prev_info[0]
+            )
+            prev_mid_inside_window = (
+                prev_info is not None
+                and prev_info[1] >= (win_start - int(SAMPLE_RATE_16K * 0.08))
+            )
+            token0_is_prior_commit = tok0_same_card or prev_mid_inside_window
         commit_rel_sec = max(0.0, (self._committed_until_sample - win_start) / float(SAMPLE_RATE_16K))
 
         # Build candidate (index, word_span, est_abs_start, est_abs_end) list
         candidates: List[Tuple[int, WordSpan, int, int]] = []
         for idx, wsp in enumerate(dec.words):
             if idx == 0 and wsp.start_sec <= 0.02:
-                if window_has_prior_commit:
+                if token0_is_prior_commit:
                     # Token[0] pinned at win_start is an old context word already emitted earlier
                     continue
                 # Brand-new first word of utterance (Zipformer always pins token[0] to 0.0)
@@ -1327,9 +1347,6 @@ class VoiceSessionProcessor:
             if is_final_pause:
                 self._pending_stream_words.clear()
             return events
-
-        # Per-room dynamic card map (built-in 14 cards + user-saved custom homophones on Server1)
-        active_word_map = self.models.get_room_word_map(self.room_id)
 
         # PROBE MODE (Học Từ Đồng Âm 10 Lần): trả về mọi từ thật AI nghe được để người dùng
         # kiểm tra & bấm Lưu lên Server1 (KHÔNG phát sự kiện card lên bàn chơi / Web).
@@ -1410,11 +1427,13 @@ class VoiceSessionProcessor:
         # cards NEVER subsidize a following conversation sentence like "hai anh em...")!
         uncomm_words: List[WordSpan] = []
         for idx, w in enumerate(dec.words):
-            if idx == 0 and w.start_sec <= 0.02 and window_has_prior_commit:
-                continue
-            mid_s = (w.start_sec + w.end_sec) * 0.5
-            if window_has_prior_commit and mid_s <= max(0.0, commit_rel_sec - 0.02):
-                continue
+            if idx == 0 and w.start_sec <= 0.02:
+                if token0_is_prior_commit:
+                    continue
+            else:
+                mid_s = (w.start_sec + w.end_sec) * 0.5
+                if window_has_prior_commit and mid_s <= max(0.0, commit_rel_sec - 0.02):
+                    continue
             uncomm_words.append(w)
 
         if len(uncomm_words) >= 2:

@@ -1,3 +1,12 @@
+## [2026-12-13] Vá Cờ `window_has_prior_commit` Nuốt Im Lặng Lá Mới Ở Đầu Cửa Sổ (`05:34` Mất `"sáu"` Sau `"bảy"`)
+- **Triệu chứng thực tế (`05:34:37`)**: Lượt `05:32` ăn đủ `12/12` (`7 6 9 8 k 3 5 không 2 j 10 Q`), nhưng lượt `05:34` sau khi chốt `final:bảy` (`37.543`) tới `final:chín` (`38.878`) lại bị mất trắng lá `"sáu"` ở giữa mà **không hề có log `🛡️ Chặn`**.
+- **Nguyên nhân gốc ([voice_engine.py](file:///e:/iosapp/voice-worker/voice_engine.py#L1292-L1325))**: `window_has_prior_commit` chỉ kiểm tra `_last_emitted_end_sample >= win_start - 60ms` rồi bỏ qua thẳng `dec.words[0]` (khi `start_sec <= 0.02`). Khi cửa sổ mới mở sát sau từ cũ nên từ cũ không còn trong cửa sổ và `words[0]` chính là từ mới (`"sáu"`), code vẫn tưởng `words[0]` là từ cũ (`"bảy"`) nên bỏ qua im lặng và nhảy luôn sang `words[1]` (`"chín"`).
+- **Cách sửa ĐÚNG**: Chỉ gán `token0_is_prior_commit = True` khi `has_recent_context` thật sự lùi qua phần audio đã chốt (`_committed_until_sample > win_start + 20ms`) **VÀ** (`dec.words[0]` cùng lá với `_last_emitted_word_info`, hoặc tâm từ trước thật sự nằm trong cửa sổ `[win_start - 80ms:]`).
+- **Kiểm chứng sau chỉnh sửa cuối**:
+  - `3_gia_48k.wav (apple_hw)` tăng từ `7 → 8/8` (`0` bị chặn); `46.m4a` **`14/14` `K`**; `47.m4a` **`13/13` `0`** (`0` `Mơ hồ`).
+  - `bench_v3_fast.py`: `rec_48` & `rec_48+FAN8dB (600Hz)` **16/16 EXACT**, `rec_48 0.75x` **16/16**, `rec_45` **20/20**, `rec_49` `28/30` (`apple_hw`) / `27/30` (`discord`), `26 OOV` **0 FP**, `Continuous Chatter` **0/12**, `20s` phòng+thở/đập **0 FP**, `10s` quạt **0 FP**.
+  - `test_e2e_voice_and_top3.py`: **PASSED 100%**.
+
 ## [2026-12-13] Tin Chuỗi Nối Tiếp Của Mọi Lá Trong 14 Lá (`min_lp -2.75`) & Nới Đệm Gió Đầu Từ Khi Giải Cứu
 - **Triệu chứng & yêu cầu thực tế từ người dùng (`05:14` trên dãy `7698k3542j10Q`)**:
   - Sau khi chốt `"bài"` (`7`, thuộc bảng từ khóa đang hoạt động), lá `"sáu"` (`6`, `rms=0.1654`) đọc nối ngay sau bị chặn bởi `Mơ hồ ("sáu", lp=-2.18 < -2.00)`. Người dùng yêu cầu: đã vào chuỗi đọc 14 lá thì **bất cứ từ nào thuộc 14 lá nối tiếp ngay phía sau** phải được tin (không đánh `Mơ hồ`), đồng thời giải cứu tách riêng không được cắt cụt âm gió `/s/` ở dòng 1590.
