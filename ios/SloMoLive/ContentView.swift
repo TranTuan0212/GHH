@@ -27,7 +27,9 @@ struct CameraPreviewView: UIViewRepresentable {
     func makeUIView(context: Context) -> VideoPreviewView {
         let view = VideoPreviewView()
         view.backgroundColor = .black
-        view.videoPreviewLayer.session = session
+        if !BlackScreenManager.shared.isActive {
+            view.videoPreviewLayer.session = session
+        }
         view.videoPreviewLayer.videoGravity = .resizeAspectFill
         if let conn = view.videoPreviewLayer.connection, conn.isVideoOrientationSupported {
             conn.videoOrientation = CameraManager.current?.currentCaptureOrientation ?? .portrait
@@ -43,8 +45,18 @@ struct CameraPreviewView: UIViewRepresentable {
 
     func updateUIView(_ uiView: VideoPreviewView, context: Context) {
         VideoPreviewView.activePreviewLayer = uiView.videoPreviewLayer
-        if uiView.videoPreviewLayer.session !== session {
+        if BlackScreenManager.shared.isActive {
+            if uiView.videoPreviewLayer.session != nil {
+                uiView.videoPreviewLayer.session = nil
+            }
+        } else if uiView.videoPreviewLayer.session !== session {
             uiView.videoPreviewLayer.session = session
+        }
+        if let conn = uiView.videoPreviewLayer.connection, conn.isVideoOrientationSupported {
+            let targetOri = CameraManager.current?.currentCaptureOrientation ?? .portrait
+            if conn.videoOrientation != targetOri {
+                conn.videoOrientation = targetOri
+            }
         }
         context.coordinator.parent = self
     }
@@ -360,7 +372,7 @@ struct ContentView: View {
                 networkManager.logout()
             }
             roiSync.stop()
-            cameraManager.pauseMotionUpdates()
+            cameraManager.stopCameraSession()
             usernameInput = ""
             passwordInput = ""
             showRealLogin = false
@@ -371,7 +383,7 @@ struct ContentView: View {
         .onChange(of: networkManager.isAuthenticated) { authenticated in
             if !authenticated {
                 roiSync.stop()
-                cameraManager.pauseMotionUpdates()
+                cameraManager.stopCameraSession()
                 usernameInput = ""
                 passwordInput = ""
                 showRealLogin = false
@@ -893,7 +905,9 @@ private struct StatusChip: View {
 /// Singleton quản lý màn hình đen phủ toàn màn hình (present trực tiếp lên rootViewController chính để iOS ẩn Homebar & chặn vuốt lần 1).
 final class BlackScreenManager {
     static let shared = BlackScreenManager()
+    private(set) var isActive: Bool = false
     private weak var presentedVC: BlackViewController?
+    private weak var detachedSession: AVCaptureSession?
     private var lockObserver: NSObjectProtocol?
     private var resignObserver: NSObjectProtocol?
     private var activeObserver: NSObjectProtocol?
@@ -919,9 +933,16 @@ final class BlackScreenManager {
 
             // Lưu độ sáng hiện tại trước khi hạ về 0
             self.previousBrightness = UIScreen.main.brightness
+            self.isActive = true
 
-            // Ngắt render preview layer để giảm tải GPU & nhiệt độ, không ảnh hưởng luồng Live
-            VideoPreviewView.activePreviewLayer?.connection?.isEnabled = false
+            // Ngắt hẳn previewLayer khỏi captureSession để giải phóng 100% GPU preview khi Live ẩn (không ảnh hưởng luồng RTMP)
+            if let layer = VideoPreviewView.activePreviewLayer {
+                layer.connection?.isEnabled = false
+                if let sess = layer.session {
+                    self.detachedSession = sess
+                    layer.session = nil
+                }
+            }
 
             let vc = BlackViewController()
             vc.modalPresentationStyle = .overFullScreen
@@ -1010,8 +1031,23 @@ final class BlackScreenManager {
             }
             self.presentedVC?.dismiss(animated: false)
             self.presentedVC = nil
-            // Bật lại render preview layer khi mở sáng màn hình
-            VideoPreviewView.activePreviewLayer?.connection?.isEnabled = true
+            self.isActive = false
+            // Gắn lại previewLayer vào captureSession khi mở sáng màn hình
+            if let layer = VideoPreviewView.activePreviewLayer {
+                if layer.session == nil, let sess = self.detachedSession ?? CameraManager.current?.session {
+                    layer.session = sess
+                }
+                if let conn = layer.connection {
+                    if conn.isVideoOrientationSupported {
+                        let targetOri = CameraManager.current?.currentCaptureOrientation ?? .portrait
+                        if conn.videoOrientation != targetOri {
+                            conn.videoOrientation = targetOri
+                        }
+                    }
+                    conn.isEnabled = true
+                }
+            }
+            self.detachedSession = nil
             UIScreen.main.brightness = self.previousBrightness
             UIApplication.shared.isIdleTimerDisabled = false
             VolumeObserver.shared.resetVolumeSliderToMid()
@@ -1516,11 +1552,13 @@ public class RoiSyncManager: ObservableObject {
                         let rawY = json["y"] as? CGFloat ?? 0.5
 
                         DispatchQueue.main.async {
-                            guard let layer = VideoPreviewView.activePreviewLayer, layer.bounds.width > 0, layer.bounds.height > 0 else {
+                            guard !BlackScreenManager.shared.isActive, let layer = VideoPreviewView.activePreviewLayer, layer.session != nil, layer.bounds.width > 0, layer.bounds.height > 0 else {
                                 let normPt = CGPoint(x: rawX, y: rawY)
                                 let devPt = CameraManager.current?.convertVideoNormalizedPointToDevicePoint(normPt) ?? normPt
                                 CameraManager.current?.focus(at: devPt, shouldLock: true)
-                                self.showRemoteFocusIndicator(at: CGPoint(x: UIScreen.main.bounds.width * rawX, y: UIScreen.main.bounds.height * rawY))
+                                if !BlackScreenManager.shared.isActive {
+                                    self.showRemoteFocusIndicator(at: CGPoint(x: UIScreen.main.bounds.width * rawX, y: UIScreen.main.bounds.height * rawY))
+                                }
                                 return
                             }
 
@@ -1577,13 +1615,17 @@ public class RoiSyncManager: ObservableObject {
                     case "exposure":
                         let bias = (json["bias"] as? NSNumber)?.floatValue ?? 0.0
                         CameraManager.current?.setRemoteExposure(bias: bias)
-                        self.showRemoteNoticeText("☀️ Web Bù Sáng: \(String(format: "%.1f", bias)) EV")
+                        if !BlackScreenManager.shared.isActive {
+                            self.showRemoteNoticeText("☀️ Web Bù Sáng: \(String(format: "%.1f", bias)) EV")
+                        }
 
                     case "zoom":
                         let rawFactor = (json["factor"] as? NSNumber)?.doubleValue ?? 1.0
-                        let factor = CGFloat(max(1.0, min(8.0, rawFactor)))
+                        let factor = CGFloat(max(1.0, min(4.0, rawFactor)))
                         CameraManager.current?.setRemoteZoom(factor: factor)
-                        self.showRemoteNoticeText("🔍 Web Thu Phóng: \(String(format: "%.1fx", factor))")
+                        if !BlackScreenManager.shared.isActive {
+                            self.showRemoteNoticeText("🔍 Web Thu Phóng: \(String(format: "%.1fx", factor))")
+                        }
                     default:
                         break
                     }

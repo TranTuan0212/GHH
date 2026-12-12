@@ -215,14 +215,14 @@ public class CameraManager: NSObject, ObservableObject {
         BitratePreset(mbps: 10, label: "10 Mbps - Cực nét"),
         BitratePreset(mbps: 12, label: "12 Mbps - Wi-Fi mạnh")
     ]
-    public static let defaultBitrateMbps = 8
+    public static let defaultBitrateMbps = 6
     private static let minBitrateRatio = 0.30
     private static let bitrateDefaultsKey = "SloMoLive.streamBitrateMbps"
     private static let adaptiveDefaultsKey = "SloMoLive.streamAdaptiveBitrate"
 
     @Published public private(set) var selectedResolution: ResolutionPreset = {
         let saved = UserDefaults.standard.string(forKey: CameraManager.resolutionDefaultsKey) ?? ""
-        return ResolutionPreset(rawValue: saved) ?? .p1080_120
+        return ResolutionPreset(rawValue: saved) ?? .p720_120
     }()
 
     @Published public private(set) var selectedQuality: Float = {
@@ -742,6 +742,18 @@ public class CameraManager: NSObject, ObservableObject {
             }
         @unknown default:
             completion?(false)
+        }
+    }
+
+    /// Tắt hẳn phiên camera 120fps & cảm biến chuyển động khi đăng xuất / về màn MB / ẩn xuống nền để chống nóng máy
+    public func stopCameraSession() {
+        pauseMotionUpdates()
+        sessionQueue.async { [weak self] in
+            guard let self = self else { return }
+            if self.captureSession.isRunning {
+                self.captureSession.stopRunning()
+                print("[CameraManager] ❄️ Đã tắt captureSession khi rời màn Live (giảm nhiệt độ & pin)")
+            }
         }
     }
 
@@ -1387,27 +1399,28 @@ public class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    /// Điều khiển thu phóng ống kính / cảm biến (videoZoomFactor) từ xa qua Web
+    /// Điều khiển thu phóng ống kính / cảm biến (videoZoomFactor) từ xa qua Web.
+    /// Giới hạn trần 4.0x, gán trực tiếp (bỏ ramp 120fps gây nóng ISP & tăng đột biến bitrate H.264)
+    /// và không kích hoạt re-render SwiftUI khi màn hình đen đang bật.
     public func setRemoteZoom(factor: CGFloat) {
         sessionQueue.async { [weak self] in
             guard let self = self, let device = self.videoDeviceInput?.device else { return }
+            let minZoom = max(CGFloat(1.0), device.minAvailableVideoZoomFactor)
+            let formatMax = device.activeFormat.videoMaxZoomFactor
+            let maxZoom = min(min(device.maxAvailableVideoZoomFactor, formatMax), CGFloat(4.0))
+            let clamped = max(minZoom, min(factor, maxZoom))
+            guard abs(device.videoZoomFactor - clamped) >= 0.02 else { return }
             do {
                 try device.lockForConfiguration()
                 defer { device.unlockForConfiguration() }
-                let minZoom = max(CGFloat(1.0), device.minAvailableVideoZoomFactor)
-                let formatMax = device.activeFormat.videoMaxZoomFactor
-                let maxZoom = min(min(device.maxAvailableVideoZoomFactor, formatMax), CGFloat(8.0))
-                let clamped = max(minZoom, min(factor, maxZoom))
                 if device.isRampingVideoZoom {
                     device.cancelVideoZoomRamp()
                 }
-                if abs(device.videoZoomFactor - clamped) > 0.02 {
-                    device.ramp(toVideoZoomFactor: clamped, withRate: 14.0)
-                } else {
-                    device.videoZoomFactor = clamped
-                }
+                device.videoZoomFactor = clamped
                 DispatchQueue.main.async {
-                    self.currentZoomFactor = clamped
+                    if !BlackScreenManager.shared.isActive {
+                        self.currentZoomFactor = clamped
+                    }
                 }
                 print("[CameraManager] 🔍 Đã thu phóng camera từ xa: \(String(format: "%.1fx", clamped)) (range \(String(format: "%.1f", minZoom))..\(String(format: "%.1f", maxZoom)))")
             } catch {

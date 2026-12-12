@@ -1,3 +1,27 @@
+## [2026-12-12] Sửa delay Live sau khi Hẹn Slow quay lại & Tản nhiệt iPhone Server 1 khi dùng Zoom
+- **Triệu chứng**:
+  1. Trên Web Server 1, mỗi lần Hẹn Slow xong quay về Live thì luồng Live bị trễ (delay) rất nhiều.
+  2. Trên iPhone App Live Server 1, từ sau khi thêm tính năng Thu Phóng Zoom từ xa (`1628eb1`) thì máy nóng nhanh.
+- **Nguyên nhân gốc đã kiểm chứng trên code thật**:
+  1. **Web (`web/src/components/LivePlayer.tsx`)**:
+     - `jumpToLive()` quên xóa `scheduledSlowRef.current` (cờ giữ mãi `triggered: true` sau lần hẹn đầu), khiến nhánh `LEVEL_LOADED` (`!scheduledSlowRef.current`) ngừng tịnh tiến/xả buffer HLS mãi mãi và gọi `hls.startLoad(-1)` lặp tranh băng thông với WebRTC.
+     - Live Catch-up Watchdog kiểm tra `lv.buffered.length > 0`, nhưng với WebRTC `MediaStream` trên Chrome/Safari `lv.buffered.length` luôn `= 0` → Watchdog hoàn toàn không chạy! Trong lúc xem Slow-Mo (`!isLive`), PiP WebRTC vẫn chạy song song và dồn Jitter Buffer / Decoder Queue lên nhiều giây mà `jumpToLive()` chỉ gọi `liveVid.play()` không xả hàng đợi.
+     - Khi chạy HLS Fallback Live, `jumpToLive()` lại gọi `replayVideoRef.pause()` rồi nhảy lùi `-1.5s` cộng thêm `startLoad(-1)`.
+  2. **iOS Server 1 (`ios/SloMoLive/CameraManager.swift`, `ContentView.swift`)**:
+     - Server 1 chưa có bản vá tản nhiệt (mặc định vẫn `1080p @ 120fps • 8 Mbps` nặng gấp `2.25×` `720p120`, `BlackScreenManager.show()` chỉ tắt `isEnabled = false` chưa tách `layer.session = nil`, và chưa gọi `stopCameraSession()` khi đăng xuất/ẩn app).
+     - `setRemoteZoom()` dùng `ramp(toVideoZoomFactor:withRate:14.0)` (tối đa `6x–8x`) trên cảm biến đơn `.builtInWideAngleCamera` ở `1080p120` làm ISP cắt+phóng 120fps và tăng nhiễu hạt ép H.264 encoder chạy kịch trần; kết hợp slider Web throttle `60ms` gọi `showRemoteNoticeText` / `@Published currentZoomFactor` dựng lại SwiftUI liên tục cả khi màn hình đen đang bật.
+- **Cách sửa ĐÚNG**:
+  1. `web/src/components/LivePlayer.tsx`:
+     - Xóa sạch `scheduledSlowRef.current` trong `jumpToLive()` và dùng cờ `hasPendingSchedule` (`!triggered`) trong `LEVEL_LOADED` / fallback.
+     - Thêm `setWebRtcJitterTarget()` & `flushWebRtcLiveDelay()`: đặt `playoutDelayHint = 0`, `jitterBufferTarget = 0` khi đang ở Slow-Mo PiP và khi bấm Về Live, xả tức thì decoder queue bằng re-attach `srcObject` (0ms mạng) khi vừa ở Slow `>= 1.2s`, và hậu kiểm bằng **`pc.getStats()` (`jitterBufferDelay / jitterBufferEmittedCount`, `framesDecoded` vs `framesReceived`)** thật sự trong cả `flushWebRtcLiveDelay` lẫn Live Catch-up Watchdog (tự reconnect WHEP nếu hàng đợi mạng vẫn `> 1.1s` hoặc decoder treo).
+     - Đồng bộ cải tiến Hẹn Slow mượt (`pre-seek`, `isTimeBufferedWithLead` chờ sẵn `>= 0.55s` buffer lead, chỉ gọi `hls.startLoad` khi thật sự thiếu RAM buffer); sửa nhánh HLS Fallback trong `jumpToLive()` nhảy sát `-0.65s` không pause.
+     - Giới hạn thanh Zoom Web ở **`1x–4x`** (`[1, 1.5, 2, 2.5, 3, 4]`), tăng debounce kéo slider từ `60ms → 200ms` kèm khử trùng lặp `lastEmittedZoomRef`.
+  2. `ios/SloMoLive/CameraManager.swift` & `ios/SloMoLive/ContentView.swift`:
+     - Đưa mặc định Server 1 về **`720p @ 120fps • 6 Mbps`** (vẫn giữ nút `1080p120` để tự chọn), thêm `stopCameraSession()` gọi khi đăng xuất/ẩn app, tách hẳn `layer.session = nil` trong `BlackScreenManager.show()` (kèm guard `layer.session != nil` cho remote tap-to-focus khi màn hình đen đang bật để vẫn lấy nét chuẩn bằng toán học `convertVideoNormalizedPointToDevicePoint`).
+     - Tối ưu `setRemoteZoom`: trần **`4.0x`**, gán trực tiếp `device.videoZoomFactor = clamped` (bỏ `ramp()` 120fps), bỏ qua nếu đổi `< 0.02`, và không bắn `@Published currentZoomFactor` / `showRemoteNoticeText` khi `BlackScreenManager.shared.isActive == true`.
+- **KHÔNG ĐƯỢC làm lại**: Không kiểm tra delay WebRTC bằng `lv.buffered.length` (luôn `= 0` với `MediaStream`); không giữ `scheduledSlowRef` chặn `LEVEL_LOADED` sau khi đã về Live; không dùng `ramp(toVideoZoomFactor:)` hoặc mặc định `1080p120 / 8Mbps` + để dính `layer.session` dưới màn hình đen trên iOS.
+- **Kiểm thử**: `web` (`tsc && vite build`) PASS 0 lỗi; `audit_ios_s1_thermal_zoom.py` (Swift 5 lexer + 14 assertions trên `CameraManager.swift` 1777 dòng & `ContentView.swift` 2673 dòng) PASS 100%, 0 UTF-8 BOM, `REAL_SECRET_LEAKS=0`.
+
 ## [2026-12-12] Nâng cấp trọn bộ YOLOv8l V3 + Low-Light V3 Priority + Auto Low-Light Rescue + V3 Native-640 Rescue
 - **Mục tiêu**: Thay thế `server/ai_models/yolov8l_cards.onnx` từ bản V2 sang bản **V3** (train 16 epochs kế thừa từ V2 trên bộ 18.580 ảnh 52 lá gồm 48.3% tối/bóng đổ + 6.240 ảnh hơi úp đối diện cam + 900 ảnh EMPTY; backup V2 tại `E:\card_train_v3\yolov8l_cards_v2_backup.onnx`) và gỡ nút thắt ghép phiếu khiến 2 model phụ `LGD3+LGD4` (chưa train bài tối/úp đối diện) đè phiếu V3 trong `server/src/services/cardVisionAI.ts`.
 - **Nguyên nhân gốc đã chứng minh bằng thực nghiệm**:
