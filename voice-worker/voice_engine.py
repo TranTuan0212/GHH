@@ -435,15 +435,35 @@ class SharedVoiceModels:
             t_end = min(seg_dur, max(t_start, (cur_ts[-1] - pad_sec))) if cur_ts else t_start
             valid_lps = [float(v) for v in cur_lps if math.isfinite(v)]
             avg_lp = (sum(valid_lps) / len(valid_lps)) if valid_lps else -9.9
-            word_spans.append(
-                WordSpan(
-                    word=w,
-                    start_sec=t_start,
-                    end_sec=t_end,
-                    avg_log_prob=avg_lp,
-                    has_log_prob=len(valid_lps) > 0,
-                )
+            new_ws = WordSpan(
+                word=w,
+                start_sec=t_start,
+                end_sec=t_end,
+                avg_log_prob=avg_lp,
+                has_log_prob=len(valid_lps) > 0,
             )
+            # Sherpa Zipformer modified_beam_search occasionally emits a co-located duplicate/prefix
+            # ghost token at the exact same onset (e.g. ('không', 0.0, -0.00) + ('không', 0.04, -7.74)).
+            # Keep only the stronger span so word count and log-prob gates are not polluted.
+            if word_spans:
+                prev_ws = word_spans[-1]
+                same_or_prefix = (
+                    new_ws.word == prev_ws.word
+                    or prev_ws.word.startswith(new_ws.word)
+                    or new_ws.word.startswith(prev_ws.word)
+                )
+                if same_or_prefix and abs(new_ws.start_sec - prev_ws.start_sec) <= 0.14:
+                    prefer_new = (
+                        (new_ws.avg_log_prob > prev_ws.avg_log_prob + 0.35)
+                        or (new_ws.word == prev_ws.word and new_ws.avg_log_prob > prev_ws.avg_log_prob)
+                    )
+                    if prefer_new:
+                        word_spans[-1] = new_ws
+                    cur_chars.clear()
+                    cur_ts.clear()
+                    cur_lps.clear()
+                    return
+            word_spans.append(new_ws)
             cur_chars.clear()
             cur_ts.clear()
             cur_lps.clear()
@@ -1400,22 +1420,23 @@ class VoiceSessionProcessor:
         if len(uncomm_words) >= 2:
             if len(uncomm_words) == 2 and f"{uncomm_words[0].word} {uncomm_words[1].word}" in BLOCKED_CHATTER_PAIRS:
                 self._pending_stream_words.clear()
-                self._recent_chatter_until_sample = max(
-                    self._recent_chatter_until_sample, win_end + int(SAMPLE_RATE_16K * 1.00)
-                )
                 if is_final_pause:
+                    self._recent_chatter_until_sample = max(
+                        self._recent_chatter_until_sample, win_end + int(SAMPLE_RATE_16K * 1.00)
+                    )
                     safe_tail = min(win_end - 1280, self._last_speech_sample)
                     self._committed_until_sample = max(self._committed_until_sample, safe_tail)
-                return [{"type": "rejected", "reason": f'Câu hội thoại ("{dec.text}")', "rms": round(uncomm_pk, 5)}]
+                    return [{"type": "rejected", "reason": f'Câu hội thoại ("{dec.text}")', "rms": round(uncomm_pk, 5)}]
+                return events
 
             card_hits = sum(1 for w in uncomm_words if w.word in active_word_map)
             # If < 65% of uncommitted words are valid card words -> ordinary conversation -> BLOCK 100%!
             if (card_hits / len(uncomm_words)) < 0.65:
                 self._pending_stream_words.clear()
-                self._recent_chatter_until_sample = max(
-                    self._recent_chatter_until_sample, win_end + int(SAMPLE_RATE_16K * 1.00)
-                )
                 if is_final_pause:
+                    self._recent_chatter_until_sample = max(
+                        self._recent_chatter_until_sample, win_end + int(SAMPLE_RATE_16K * 1.00)
+                    )
                     safe_tail = min(win_end - 1280, self._last_speech_sample)
                     self._committed_until_sample = max(self._committed_until_sample, safe_tail)
                     return [{"type": "rejected", "reason": f'Câu nói chuyện ("{dec.text}")', "rms": round(uncomm_pk, 5)}]
@@ -1529,21 +1550,39 @@ class VoiceSessionProcessor:
             if is_ambient_faint:
                 min_lp = max(min_lp, -0.70)
             elif in_chatter_cooldown:
-                min_lp = max(min_lp, -0.95)
-            elif owner_boost:
-                min_lp -= 0.25
-            if wsp.has_log_prob and wsp.avg_log_prob < min_lp:
-                if is_old_token:
-                    max_committed_abs = max(max_committed_abs, word_advance)
-                    events.append({
-                        "type": "rejected",
-                        "reason": f'Mơ hồ ("{wsp.word}", lp={wsp.avg_log_prob:.2f} < {min_lp:.2f})',
-                        "rms": round(w_pk, 5),
-                    })
-                continue
+                min_lp = max(min_lp, -1.25)
+            else:
+                if owner_boost:
+                    min_lp -= 0.25
+                if (
+                    w_pk >= 0.08
+                    and w_room_snr >= 7.0
+                    and wsp.word not in SOLO_CHATTER_PRONE_WORDS
+                ):
+                    min_lp -= 0.45
 
             card_val = active_word_map[wsp.word]
             is_custom_alias = wsp.word not in CORE_CARD_WORD_MAP
+
+            if wsp.has_log_prob and wsp.avg_log_prob < min_lp:
+                # Suppress confusing Mơ hồ logs for decaying trailing echoes of an already-emitted syllable
+                tail_ref = prior_emitted_info or self._last_emitted_word_info
+                is_trailing_echo = False
+                if tail_ref is not None:
+                    prev_val, prev_mid = tail_ref
+                    gap_tail = abs(abs_mid - prev_mid)
+                    related_echo = (prev_val == card_val) or (prev_val == "__hidden__" and wsp.word in {"k", "c"})
+                    if related_echo and gap_tail <= int(SAMPLE_RATE_16K * 0.55) and not self._has_energy_valley_between(prev_mid, abs_mid):
+                        is_trailing_echo = True
+                if is_old_token:
+                    max_committed_abs = max(max_committed_abs, word_advance)
+                    if not is_trailing_echo:
+                        events.append({
+                            "type": "rejected",
+                            "reason": f'Mơ hồ ("{wsp.word}", lp={wsp.avg_log_prob:.2f} < {min_lp:.2f})',
+                            "rms": round(w_pk, 5),
+                        })
+                continue
 
             # 2-Tick Stability Consensus during progressive streaming:
             # Eliminates mid-syllable prefix hallucinations ("bồi" -> "bốn" + "bồi") and 1-tick spikes ("ba", "đầm đầm").

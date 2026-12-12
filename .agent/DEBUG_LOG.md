@@ -1,3 +1,20 @@
+## [2026-12-13] Vá Chặn Oan `"già"` Do Cooldown Hội Thoại & Lọc Token Đuôi/Lặp Đè Của `"không"` / `"k"`
+- **Triệu chứng thực tế từ người dùng**:
+  1. Đang đọc liên tiếp `"bồi" -> "đầm" -> "già" -> "không"` thì `"già"` bị chặn bởi `Mơ hồ ("già", lp=-0.98 < -0.95) (rms=0.1442)` rồi ngay sau đó lại nhận `"không"`.
+  2. Đọc rõ `"không"` (`rms=0.23–0.28`, Mic Apple `apple_hw`) dù đã phát `final:không` vẫn kèm thông báo `Mơ hồ ("không", lp=-1.59 / -4.01 / -4.00 < -1.55)` và `Mơ hồ ("k", lp=-1.96 < -1.55)`.
+- **Nguyên nhân gốc đã chứng minh**:
+  1. **Cooldown `"già"`**: Trong [voice_engine.py](file:///e:/iosapp/voice-worker/voice_engine.py), nhánh lọc hội thoại cập nhật `_recent_chatter_until_sample` (+`1.0s`, ép `min_lp >= -0.95`) **ngay cả ở các tick stream đang dở âm tiết (`is_final_pause=False`)** khi Zipformer đoán nhầm 1 nhịp trung gian thành từ OOV, làm từ bài rõ ngay sau đó (`"già"`, `lp=-0.98`) bị kẹp dưới `-0.95` và rớt oan.
+  2. **Token lặp đè & ngưỡng `"không"`/`"k"`**: Truy vết trực tiếp trên `47.m4a` và `49.m4a` cho thấy `decode_words_with_timestamps` (`Sherpa Zipformer modified_beam_search`) đôi khi sinh 2 token trùng/tiền tố tại cùng 1 mốc (`('không', 0.0, -0.00)` + `('không', 0.04, -7.74)` hoặc `('năm', 0.0, -0.00)` + `('năm', 0.0, -8.21)`), đồng thời các token đuôi suy giảm của cùng 1 âm `"không"` (`lp=-4.01/-4.00`, `"k" -1.96`) bị kiểm tra `min_lp` trước bước loại trùng cùng âm tiết nên phát sinh log `Mơ hồ` giả sau khi lá bài đã chốt; ngoài ra mức `-1.55` hơi gắt khi người dùng đọc to rõ trực tiếp sát mic (`rms >= 0.08, SNR >= 7.0`).
+- **Cách sửa ĐÚNG (`e:\iosapp\voice-worker\voice_engine.py`)**:
+  1. Chỉ kích hoạt `_recent_chatter_until_sample` khi câu hội thoại đã dứt hơi (`is_final_pause=True`) và nới mức phạt cooldown từ `-0.95` lên `-1.25`.
+  2. Trong `decode_words_with_timestamps`: gộp các `WordSpan` trùng/tiền tố đè sát tại cùng mốc (`<= 0.14s`), chỉ giữ span có `avg_log_prob` cao hơn.
+  3. Trong `_decode_and_commit`: không phát `rejected: Mơ hồ` cho phần đuôi suy giảm cùng âm tiết đã vừa chốt (`<= 0.55s` và không có thung lũng năng lượng `_has_energy_valley_between`); đồng thời mở rộng thêm `-0.45` vào `min_lp` **riêng cho lời đọc to và sạch** (`w_pk >= 0.08`, `w_room_snr >= 7.0`, không áp dụng cho `SOLO_CHATTER_PRONE_WORDS`, tiếng nhỏ hay đang cooldown hội thoại).
+- **KHÔNG ĐƯỢC làm lại**: Không set `_recent_chatter_until_sample` ở tick `is_final_pause=False`; không nới `min_lp` cho `SOLO_CHATTER_PRONE_WORDS` (`dạ, bỏ, tư, lăm`) hay âm yếu `rms < 0.08`.
+- **Kiểm chứng sau chỉnh sửa cuối**:
+  - `46.m4a`, `47.m4a`, `3_gia_48k.wav`: `46.m4a` 14/14 `K`, `47.m4a` 12/12 `0` (sạch lỗi `Mơ hồ -7.79`), `3_gia_48k.wav` 7/7 `K` (`0` bị chặn).
+  - `bench_v3_fast.py`: `rec_48` & `rec_48+FAN8dB (600Hz)` **16/16 EXACT** (Discord & AppleHW), `rec_48 0.75x` **16/16**, `rec_49` `28/30`, `rec_45` **20/20**, `26 OOV` **0 FP**, `12` câu hội thoại **0/12**, `20s` phòng+thở/đập **0 FP**, `10s` quạt **0 FP**.
+  - `bench_voice_worker.py` (`rec_48 16/16 EXACT`, `FAN=0 FP`, `SILENCE=0 FP`) & `test_e2e_voice_and_top3.py` (**PASS 100%**).
+
 ## [2026-12-13] Thêm Modal Xem & Quản Lý Từ Đồng Âm 14 Lá Bài Theo Từng Tài Khoản Trong Tab `Quản Lý Admin`
 - **Yêu cầu**: Admin cần xem được trên từng tài khoản (hoặc từng lá bài) người dùng đã add những từ đồng âm nào rồi.
 - **Thay đổi (`e:\iosapp\web`)**:
