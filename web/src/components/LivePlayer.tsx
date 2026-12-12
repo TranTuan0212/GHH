@@ -3315,12 +3315,7 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
       }
     }
 
-    showModeNotice(
-      'live',
-      'LIVE - TRỰC TIẾP',
-      'Đã chuyển về luồng video thời gian thực',
-      'Bấm [Enter] hoặc chọn tốc độ để tua chậm'
-    );
+    // Đã gỡ bảng thông báo màu đỏ lớn khi chuyển về Live để không che video
   };
 
   const lastRoundFinishedAtRef = useRef<number>(0);
