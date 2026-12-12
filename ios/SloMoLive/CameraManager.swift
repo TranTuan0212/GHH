@@ -126,6 +126,38 @@ public class CameraManager: NSObject, ObservableObject {
     /// Mức thu phóng ống kính camera hiện tại (1.0x - 6.0x, điều khiển từ xa từ Web hoặc trực tiếp)
     @Published public var currentZoomFactor: CGFloat = 1.0
 
+    /// Trạng thái nhiệt độ phần cứng iPhone (chỉ giám sát & cảnh báo, KHÔNG tự hạ 1080p120 hay bitrate)
+    @Published public private(set) var thermalState: ProcessInfo.ThermalState = ProcessInfo.processInfo.thermalState
+
+    public static func thermalCode(for state: ProcessInfo.ThermalState) -> String {
+        switch state {
+        case .nominal: return "nominal"
+        case .fair: return "fair"
+        case .serious: return "serious"
+        case .critical: return "critical"
+        @unknown default: return "nominal"
+        }
+    }
+
+    public var thermalStateShortLabel: String {
+        switch thermalState {
+        case .nominal: return "Mát"
+        case .fair: return "Ấm"
+        case .serious: return "Nóng"
+        case .critical: return "Quá nhiệt"
+        @unknown default: return "Mát"
+        }
+    }
+
+    /// Đồng bộ lại trạng thái nhiệt mới nhất ra UI khi vừa tắt màn hình đen
+    public func syncThermalStateToUI() {
+        let latest = ProcessInfo.processInfo.thermalState
+        RoiSyncManager.shared.currentThermalState = CameraManager.thermalCode(for: latest)
+        DispatchQueue.main.async { [weak self] in
+            self?.thermalState = latest
+        }
+    }
+
     /// Thông số chi tiết hiển thị trực tiếp lên màn hình app để đối chiếu (iPhone 13 vs 14 Pro Max)
     @Published public var debugFormatInfo: String = ""
     @Published public var debugColorInfo: String = ""
@@ -320,94 +352,134 @@ public class CameraManager: NSObject, ObservableObject {
 
     private var isMotionActive: Bool = false
 
+    // Trạng thái tự động nối lại RTMP vô hạn khi rớt 4G/Wi-Fi quá 30s (vượt giới hạn reconnectCount=15 của LFLiveKit)
+    private var shouldKeepStreaming: Bool = false
+    private var autoReconnectWorkItem: DispatchWorkItem? = nil
+    private var autoReconnectAttempt: Int = 0
+    private var sessionAttemptId: Int = 0
+    private var networkCancellables = Set<AnyCancellable>()
+
     public override init() {
         super.init()
         CameraManager.current = self
-        setupAudioSessionObservers()
+        RoiSyncManager.shared.currentThermalState = CameraManager.thermalCode(for: ProcessInfo.processInfo.thermalState)
+        setupCameraSystemObservers()
+        setupNetworkAutoReconnectObserver()
     }
 
     deinit {
+        cancelAutoReconnect()
+        networkCancellables.removeAll()
         stopMotionUpdates()
-        removeAudioSessionObservers()
+        removeCameraSystemObservers()
     }
 
-    private func setupAudioSessionObservers() {
+    private func setupCameraSystemObservers() {
         let nc = NotificationCenter.default
-        nc.addObserver(
-            self,
-            selector: #selector(handleAudioInterruption),
-            name: AVAudioSession.interruptionNotification,
-            object: nil
-        )
-        nc.addObserver(
-            self,
-            selector: #selector(handleAudioRouteChange),
-            name: AVAudioSession.routeChangeNotification,
-            object: nil
-        )
-        nc.addObserver(
-            self,
-            selector: #selector(handleAppDidBecomeActive),
-            name: UIApplication.didBecomeActiveNotification,
-            object: nil
-        )
+        // Cố ý KHÔNG đăng ký kích hoạt lại AVAudioSession (.playAndRecord) vì Server dùng `-an` (bỏ âm thanh);
+        // giữ nguyên VolumeObserver (.playback) để bấm phím cứng âm lượng vẫn hoạt động 100% mà không mở micro.
         nc.addObserver(
             self,
             selector: #selector(handleSubjectAreaDidChange),
             name: AVCaptureDevice.subjectAreaDidChangeNotification,
             object: nil
         )
+        nc.addObserver(
+            self,
+            selector: #selector(handleThermalStateDidChange),
+            name: ProcessInfo.thermalStateDidChangeNotification,
+            object: nil
+        )
     }
 
-    private func removeAudioSessionObservers() {
+    private func removeCameraSystemObservers() {
         let nc = NotificationCenter.default
-        nc.removeObserver(self, name: AVAudioSession.interruptionNotification, object: nil)
-        nc.removeObserver(self, name: AVAudioSession.routeChangeNotification, object: nil)
-        nc.removeObserver(self, name: UIApplication.didBecomeActiveNotification, object: nil)
         nc.removeObserver(self, name: AVCaptureDevice.subjectAreaDidChangeNotification, object: nil)
+        nc.removeObserver(self, name: ProcessInfo.thermalStateDidChangeNotification, object: nil)
+    }
+
+    @objc private func handleThermalStateDidChange(notification: Notification) {
+        let state = ProcessInfo.processInfo.thermalState
+        let code = CameraManager.thermalCode(for: state)
+        RoiSyncManager.shared.currentThermalState = code
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            if !BlackScreenManager.shared.isActive {
+                self.thermalState = state
+            }
+        }
+        #if DEBUG
+        print("[CameraManager] 🌡️ ThermalState changed -> \(code)")
+        #endif
+    }
+
+    private func setupNetworkAutoReconnectObserver() {
+        NetworkMonitor.shared.$isReachable
+            .combineLatest(NetworkMonitor.shared.$currentInterface)
+            .removeDuplicates { lhs, rhs in lhs.0 == rhs.0 && lhs.1 == rhs.1 }
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] isReachable, _ in
+                guard let self = self else { return }
+                guard isReachable, self.shouldKeepStreaming else { return }
+                guard !self.isStreaming && !self.isConnecting else { return }
+                // Có mạng trở lại (hoặc vừa đổi Wi-Fi <-> 4G) khi người dùng vẫn đang Live -> nối lại ngay
+                self.scheduleAutoReconnect(overrideDelay: 1.5)
+            }
+            .store(in: &networkCancellables)
+    }
+
+    private func cancelAutoReconnect() {
+        let cancelWork = { [weak self] in
+            self?.autoReconnectWorkItem?.cancel()
+            self?.autoReconnectWorkItem = nil
+        }
+        if Thread.isMainThread {
+            cancelWork()
+        } else {
+            DispatchQueue.main.async(execute: cancelWork)
+        }
+    }
+
+    private func scheduleAutoReconnect(overrideDelay: TimeInterval? = nil) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.shouldKeepStreaming else { return }
+            guard !self.isStreaming && !self.isConnecting else { return }
+            guard !self.streamKey.isEmpty && !self.rtmpIngestUrl.isEmpty else { return }
+
+            self.autoReconnectWorkItem?.cancel()
+            self.autoReconnectWorkItem = nil
+
+            let delay: TimeInterval
+            if let ov = overrideDelay {
+                delay = ov
+            } else {
+                let schedule: [TimeInterval] = [3.0, 5.0, 8.0, 12.0, 15.0]
+                let idx = min(self.autoReconnectAttempt, schedule.count - 1)
+                delay = schedule[idx]
+                self.autoReconnectAttempt += 1
+            }
+
+            let work = DispatchWorkItem { [weak self] in
+                guard let self = self else { return }
+                guard self.shouldKeepStreaming, !self.isStreaming, !self.isConnecting else { return }
+                guard NetworkMonitor.shared.isReachable else {
+                    // Đang mất sóng hoàn toàn -> chờ NetworkMonitor báo có mạng trở lại (không đốt CPU thử liên tục)
+                    return
+                }
+                print("[CameraManager] 🔄 Tự động nối lại RTMP (lần #\(self.autoReconnectAttempt))...")
+                self.liveSession?.stopLive()
+                self.liveSession?.running = false
+                self.startLiveStream(isAutoReconnect: true)
+            }
+            self.autoReconnectWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        }
     }
 
     @objc private func handleSubjectAreaDidChange(notification: Notification) {
         // Chỉ khôi phục autofocus nếu người dùng không khóa nét cố định
         guard !self.isFocusLocked else { return }
         self.resetContinuousFocus()
-    }
-
-    @objc private func handleAudioInterruption(notification: Notification) {
-        guard let userInfo = notification.userInfo,
-              let typeValue = userInfo[AVAudioSessionInterruptionTypeKey] as? UInt,
-              let type = AVAudioSession.InterruptionType(rawValue: typeValue) else {
-            return
-        }
-
-        switch type {
-        case .began:
-            print("[CameraManager] ⚠️ Audio session bị gián đoạn (cuộc gọi / thông báo / Siri...)")
-        case .ended:
-            print("[CameraManager] ✅ Audio session kết thúc gián đoạn, tự phục hồi micro...")
-            DispatchQueue.main.async { [weak self] in
-                self?.configureAndActivateAudioSession()
-                self?.liveSession?.muted = false
-            }
-        @unknown default:
-            break
-        }
-    }
-
-    @objc private func handleAudioRouteChange(notification: Notification) {
-        print("[CameraManager] 🎧 Audio route changed, cấu hình lại micro...")
-        DispatchQueue.main.async { [weak self] in
-            self?.configureAndActivateAudioSession()
-            self?.liveSession?.muted = false
-        }
-    }
-
-    @objc private func handleAppDidBecomeActive() {
-        // Tự động kích hoạt lại Audio Session khi quay lại app từ màn hình khóa / background
-        DispatchQueue.main.async { [weak self] in
-            self?.configureAndActivateAudioSession()
-            self?.liveSession?.muted = false
-        }
     }
 
     private func startMotionUpdates() {
@@ -570,13 +642,10 @@ public class CameraManager: NSObject, ObservableObject {
     }
 
     private func rebuildLiveSession() {
-        // QUAN TRỌNG — FIX CRASH: trước đây truyền `nil` ở đây, kỳ vọng LFLiveSession xử lý như
-        // failable init (trả về nil để guard let bắt được). Thực tế bản LFLiveKit đang dùng ném
-        // NSException ('LFLiveSession init error', reason: 'audioConfiguration is nil') khi gặp
-        // nil — NSException từ Objective-C KHÔNG bắt được bằng guard/try-catch của Swift, nên app
-        // luôn abort (SIGABRT) ngay khi bấm Bắt đầu Live, bất kể có guard let hay không.
-        // Đảm bảo Audio Session đã được cấu hình và kích hoạt trước khi tạo LFLiveSession
-        configureAndActivateAudioSession()
+        // QUAN TRỌNG — FIX CRASH: LFLiveKit ném NSException ('audioConfiguration is nil') nếu truyền nil.
+        // Luôn truyền dummy LFLiveAudioConfiguration.default() NHƯNG dùng captureType: .inputMaskVideo
+        // và KHÔNG kích hoạt AVAudioSession (.playAndRecord) vì Server dùng `-an` (lọc bỏ âm thanh).
+        // Kết quả: tắt hoàn toàn mạch thu micro + bộ mã hóa AAC 48kHz -> giảm nhiệt & pin rõ rệt!
         let audioCfg: LFLiveAudioConfiguration = LFLiveAudioConfiguration.default()
         audioCfg.numberOfChannels = 1
         audioCfg.audioSampleRate = ._48000Hz
@@ -661,13 +730,9 @@ public class CameraManager: NSObject, ObservableObject {
         }
         print("[CameraManager] 🎬 LFLive encoder configured: [\(self.currentDevicePosition == .front ? "Cam Trước" : "Cam Sau")] \(targetFps)fps, size: \(Int(videoCfg.videoSize.width))x\(Int(videoCfg.videoSize.height)), 0.5s GOP Keyframe (\(gopFrames)f), bitrate \(Double(targetBitrate) / 1_000_000)Mbps (Max: \(Double(maxBitrate) / 1_000_000)Mbps, Floor: \(Double(minBitrate) / 1_000_000)Mbps, adaptive: \(isAdaptiveBitrateEnabled))")
 
-        // Kích hoạt thu âm thanh từ micro bằng .captureMaskAudioInputVideo (LFLiveKit tự thu Audio qua mic, Video nhận từ AVCaptureVideoDataOutput).
-        // LFLiveSession(...) là initializer failable -> trả về LFLiveSession?. Phải unwrap trước khi dùng.
+        // Chỉ bật luồng Video (.inputMaskVideo) — KHÔNG mở micro & AAC encoder (Server lọc bỏ audio bằng `-an`),
+        // Podfile đã vá LFLiveSession.m tự set hasCaptureAudio=YES trên keyframe video đầu tiên nên vẫn đẩy RTMP mượt.
         guard let session = LFLiveSession(
-            audioConfiguration: audioCfg,
-            videoConfiguration: videoCfg,
-            captureType: .captureMaskAudioInputVideo
-        ) ?? LFLiveSession(
             audioConfiguration: audioCfg,
             videoConfiguration: videoCfg,
             captureType: .inputMaskVideo
@@ -677,8 +742,8 @@ public class CameraManager: NSObject, ObservableObject {
             }
             return
         }
-        // Cho phép phát âm thanh, không mute micro
-        session.muted = false
+        // Tắt hoàn toàn thu âm micro để giảm nhiệt CPU/Audio DSP
+        session.muted = true
         // Đồng bộ đúng vị trí camera thực tế (cam trước hoặc cam sau) cho pipeline LFLiveKit
         session.captureDevicePosition = self.currentDevicePosition
 
@@ -747,6 +812,16 @@ public class CameraManager: NSObject, ObservableObject {
 
     /// Tắt hẳn phiên camera 120fps & cảm biến chuyển động khi đăng xuất / về màn MB / ẩn xuống nền để chống nóng máy
     public func stopCameraSession() {
+        let resetReconnect = { [weak self] in
+            self?.shouldKeepStreaming = false
+            self?.autoReconnectAttempt = 0
+            self?.cancelAutoReconnect()
+        }
+        if Thread.isMainThread {
+            resetReconnect()
+        } else {
+            DispatchQueue.main.async(execute: resetReconnect)
+        }
         pauseMotionUpdates()
         sessionQueue.async { [weak self] in
             guard let self = self else { return }
@@ -759,7 +834,7 @@ public class CameraManager: NSObject, ObservableObject {
 
     public func setupCamera(completion: @escaping (Bool) -> Void) {
         startMotionUpdates()
-        requestAudioPermissionIfNeeded()
+        // Cố ý KHÔNG gọi requestAudioPermissionIfNeeded() để không kích hoạt AVAudioSession .playAndRecord gây nóng máy
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
             self.configureAndStartSession(completion: completion)
@@ -994,6 +1069,11 @@ public class CameraManager: NSObject, ObservableObject {
                     videoDevice.automaticallyEnablesLowLightBoostWhenAvailable = false
                 }
 
+                // Tắt sửa méo hình học ống kính góc rộng (tránh ISP/GPU warp lại từng khung hình 120fps -> giảm nhiệt)
+                if videoDevice.isGeometricDistortionCorrectionSupported {
+                    videoDevice.isGeometricDistortionCorrectionEnabled = false
+                }
+
                 // Tắt hoàn toàn Video HDR để không chụp ghép đa phơi sáng (short + long) gây hiện tượng bóng ma kép (ghosting)
                 if videoDevice.automaticallyAdjustsVideoHDREnabled {
                     videoDevice.automaticallyAdjustsVideoHDREnabled = false
@@ -1075,28 +1155,29 @@ public class CameraManager: NSObject, ObservableObject {
         return (saved == "front") ? .front : .back
     }()
 
-    public func startLiveStream() {
+    public func startLiveStream(isAutoReconnect: Bool = false) {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in
+                self?.startLiveStream(isAutoReconnect: isAutoReconnect)
+            }
+            return
+        }
+
         // Đồng bộ hướng camera và tái cấu hình encoder theo đúng hướng thực tế trước khi bấm Live
         updateVideoOrientation()
         rebuildLiveSession()
 
         // Bật RTMP push — server (NMS + FFmpeg) sẽ slice thành HLS .ts/.m3u8.
         guard let session = liveSession else {
-            DispatchQueue.main.async {
-                self.errorMessage = "Chưa khởi tạo LFLiveSession. Gọi configureRtmp(...) trước."
-            }
+            self.errorMessage = "Chưa khởi tạo LFLiveSession. Gọi configureRtmp(...) trước."
             return
         }
         if streamKey.isEmpty {
-            DispatchQueue.main.async {
-                self.errorMessage = "Chưa có stream key. Gọi configureRtmp(...) trước."
-            }
+            self.errorMessage = "Chưa có stream key. Gọi configureRtmp(...) trước."
             return
         }
         if rtmpIngestUrl.isEmpty {
-            DispatchQueue.main.async {
-                self.errorMessage = "Chưa có RTMP ingest URL. Gọi configureRtmp(...) trước."
-            }
+            self.errorMessage = "Chưa có RTMP ingest URL. Gọi configureRtmp(...) trước."
             return
         }
         guard !isConnecting, !isStreaming else { return }
@@ -1106,9 +1187,7 @@ public class CameraManager: NSObject, ObservableObject {
         // Validate URL hợp lệ trước khi đẩy vào LFLiveKit. Nếu URL là localhost mà thiết bị đang
         // dùng 5G, LFLiveKit sẽ không kết nối được -> báo lỗi rõ ràng thay vì crash.
         guard let parsedURL = URL(string: url), let host = parsedURL.host, !host.isEmpty else {
-            DispatchQueue.main.async {
-                self.errorMessage = "RTMP URL không hợp lệ: \(url)"
-            }
+            self.errorMessage = "RTMP URL không hợp lệ: \(url)"
             return
         }
 
@@ -1116,6 +1195,16 @@ public class CameraManager: NSObject, ObservableObject {
         if host == "localhost" || host == "127.0.0.1" {
             print("[CameraManager] ⚠️ RTMP host là localhost — chỉ hoạt động khi iPhone cùng Wi-Fi với server. Nếu đang dùng 5G, cần server trả về IP công khai / tunnel.")
         }
+
+        // Đánh dấu ý định duy trì Live (tự nối lại nếu 4G/Wi-Fi rớt > 30s) và dừng cảm biến gia tốc 5Hz để mát máy
+        self.shouldKeepStreaming = true
+        self.cancelAutoReconnect()
+        if !isAutoReconnect {
+            self.autoReconnectAttempt = 0
+        }
+        self.sessionAttemptId += 1
+        let attemptId = self.sessionAttemptId
+        self.pauseMotionUpdates()
 
         let stream = LFLiveStreamInfo()
         stream.url = url
@@ -1128,14 +1217,9 @@ public class CameraManager: NSObject, ObservableObject {
         isConnecting = true
         errorMessage = nil
 
-
-        // ĐẶT BẰNG TRUE: Cung cấp khung hình video ngay từ đầu đồng bộ cùng audio stream,
-        // để LFLiveKit khởi tạo onMetaData đầy đủ cả 2 tracks (H.264 & AAC) cùng lúc tới MediaMTX.
+        // ĐẶT BẰNG TRUE: Cung cấp khung hình video H.264 ngay từ đầu tới MediaMTX (không mở micro/AAC)
         self.isStreamingAtomic = true
-
-        // Đảm bảo Audio Session luôn được kích hoạt và micro không bị mute trước khi bắt đầu stream
-        self.configureAndActivateAudioSession()
-        session.muted = false
+        session.muted = true
 
         // Với input video tự cung cấp, LFLiveKit chỉ xử lý pixel buffer khi session đang running.
         // Nếu không bật cờ này, RTMP vẫn có thể publish thành công nhưng pushVideo không sinh
@@ -1144,34 +1228,31 @@ public class CameraManager: NSObject, ObservableObject {
 
         // QUAN TRỌNG: session.startLive() thực hiện DNS resolve + TCP connect RTMP bên trong, có thể
         // BLOCK thread gọi vào cho tới khi timeout (mặc định hệ thống ~60-75s) nếu server không
-        // reachable (firewall, sai host, mạng chặn...). Trước đây gọi trực tiếp trên main thread
-        // (từ action của nút bấm trong ContentView) -> khi RTMP không kết nối được, UI bị đơ hoàn
-        // toàn, người dùng tưởng app crash và phải tự vuốt tắt. Đẩy ra sessionQueue để dù có treo
-        // cũng chỉ treo background queue, UI vẫn phản hồi được (ví dụ vẫn bấm được nút Dừng/Hủy).
+        // reachable (firewall, sai host, mạng chặn...). Đẩy ra sessionQueue để UI vẫn phản hồi mượt.
         sessionQueue.async { [weak self] in
             print("[CameraManager] → Gọi LFLiveSession.startLive() với URL: \(url)")
             let startTimestamp = Date()
             session.startLive(stream)
             // Mở van video sau 0.5s nếu chưa nhận .start callback (đề phòng một số bản LFLiveKit không bắn callback)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                guard let self = self, self.isConnecting || self.isStreaming else { return }
+                guard let self = self, self.sessionAttemptId == attemptId, self.isConnecting || self.isStreaming else { return }
                 self.isStreamingAtomic = true
             }
-            // KHÔNG set self?.isStreaming = true ở đây — chỉ set khi delegate báo liveStateDidChange(.start)
-            // (tức là RTMP handshake đã thành công). Nếu set true tại đây, UI sẽ hiển thị "LIVE" dù
-            // thực tế stream chưa được server chấp nhận, gây nhầm lẫn cho user.
-            //
-            // Defensive timeout: nếu sau 15 giây mà delegate vẫn không báo .start (server không phản hồi,
-            // firewall chặn, sai host...), tự động fallback để UI không bị treo ở trạng thái "đang chờ".
-            DispatchQueue.global().asyncAfter(deadline: .now() + 15) { [weak self] in
-                guard let self = self else { return }
+            // Defensive timeout: nếu sau 15 giây mà delegate vẫn không báo .start -> dừng trạng thái chờ
+            // và tự lên lịch nối lại nếu người dùng vẫn đang duy trì Live.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
+                guard let self = self, self.sessionAttemptId == attemptId else { return }
                 if !self.isStreaming {
                     print("[CameraManager] ⚠️ Timeout 15s — delegate không báo .start, kiểm tra network/server")
-                    DispatchQueue.main.async {
-                        self.isConnecting = false
-                        if self.errorMessage == nil {
-                            self.errorMessage = "Không nhận được phản hồi .start từ LFLiveKit sau 15s. Kiểm tra: (1) Server có mở port 1935? (2) iPhone cùng Wi-Fi với server? (3) Nếu dùng 5G/tunnel, điền RTMP Host Override."
-                        }
+                    self.isStreamingAtomic = false
+                    self.isConnecting = false
+                    self.liveSession?.stopLive()
+                    self.liveSession?.running = false
+                    if self.errorMessage == nil {
+                        self.errorMessage = "Không nhận được phản hồi .start từ LFLiveKit sau 15s. Đang tự động thử nối lại..."
+                    }
+                    if self.shouldKeepStreaming {
+                        self.scheduleAutoReconnect()
                     }
                 }
             }
@@ -1180,13 +1261,27 @@ public class CameraManager: NSObject, ObservableObject {
     }
 
     public func stopLiveStream() {
-        // Tắt atomic flag TRƯỚC để captureOutput ngừng push frame ngay lập tức.
-        self.isStreamingAtomic = false
-        liveSession?.stopLive()
-        liveSession?.running = false
-        DispatchQueue.main.async {
+        let doStop = { [weak self] in
+            guard let self = self else { return }
+            self.shouldKeepStreaming = false
+            self.autoReconnectAttempt = 0
+            self.sessionAttemptId += 1
+            self.cancelAutoReconnect()
+            // Tắt atomic flag TRƯỚC để captureOutput ngừng push frame ngay lập tức.
+            self.isStreamingAtomic = false
+            self.liveSession?.stopLive()
+            self.liveSession?.running = false
             self.isConnecting = false
             self.isStreaming = false
+            // Khôi phục gia tốc kế nếu camera vẫn đang mở để căn khung hình cho lần live kế tiếp
+            if self.captureSession.isRunning {
+                self.startMotionUpdates()
+            }
+        }
+        if Thread.isMainThread {
+            doStop()
+        } else {
+            DispatchQueue.main.async(execute: doStop)
         }
     }
 
@@ -1236,6 +1331,14 @@ public class CameraManager: NSObject, ObservableObject {
                         newDevice.activeVideoMaxFrameDuration = CMTimeMake(value: 1, timescale: 30)
                         self.activeCaptureFPS = 30.0
                         DispatchQueue.main.async { self.currentFPS = 30.0 }
+                    }
+
+                    // Tắt Low Light Boost và sửa méo hình học ống kính góc rộng để giảm tải ISP 120fps
+                    if newDevice.isLowLightBoostSupported {
+                        newDevice.automaticallyEnablesLowLightBoostWhenAvailable = false
+                    }
+                    if newDevice.isGeometricDistortionCorrectionSupported {
+                        newDevice.isGeometricDistortionCorrectionEnabled = false
                     }
 
                     // Tắt hoàn toàn Video HDR để không chụp ghép đa phơi sáng gây bóng ma
@@ -1356,6 +1459,10 @@ public class CameraManager: NSObject, ObservableObject {
                 if shouldLock {
                     // Tắt giám sát thay đổi vùng cảnh để KHÔNG tự động chuyển về Continuous Auto Focus khi tay người di chuyển
                     device.isSubjectAreaChangeMonitoringEnabled = false
+                    // Khóa luôn cân bằng trắng để ISP không tính toán lại AWB 120 lần/giây khi tay chia bài lướt qua
+                    if device.isWhiteBalanceModeSupported(.locked) {
+                        device.whiteBalanceMode = .locked
+                    }
                     DispatchQueue.main.async {
                         self.isFocusLocked = true
                     }
@@ -1365,10 +1472,13 @@ public class CameraManager: NSObject, ObservableObject {
                             self?.persistFrontLensWhenSettled(attempt: 0)
                         }
                     }
-                    print("[CameraManager] 🔒 Đã KHÓA NÉT cố định tại điểm chạm mặt bàn (Không đảo nét khi chia bài)")
+                    print("[CameraManager] 🔒 Đã KHÓA NÉT + AWB cố định tại điểm chạm mặt bàn (Không đảo nét & giảm tải ISP)")
                 } else {
                     if device.isSubjectAreaChangeMonitoringEnabled == false {
                         device.isSubjectAreaChangeMonitoringEnabled = true
+                    }
+                    if device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
+                        device.whiteBalanceMode = .continuousAutoWhiteBalance
                     }
                 }
 
@@ -1436,9 +1546,12 @@ public class CameraManager: NSObject, ObservableObject {
             do {
                 try device.lockForConfiguration()
                 if self.isFocusLocked {
-                    // Mở khóa -> về lại continuous auto focus
+                    // Mở khóa -> về lại continuous auto focus & AWB
                     if device.isFocusModeSupported(.continuousAutoFocus) {
                         device.focusMode = .continuousAutoFocus
+                    }
+                    if device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
+                        device.whiteBalanceMode = .continuousAutoWhiteBalance
                     }
                     self.applyExposureSettings(device: device)
                     device.isSubjectAreaChangeMonitoringEnabled = true
@@ -1447,12 +1560,15 @@ public class CameraManager: NSObject, ObservableObject {
                     }
                     print("[CameraManager] 🔄 Đã mở khóa nét -> Tự động lấy nét liên tục")
                 } else {
-                    // Khóa đúng vị trí ống kính hiện tại (vừa lấy nét xong) và lưu lại cho lần sau
+                    // Khóa đúng vị trí ống kính hiện tại (vừa lấy nét xong) + khóa cân bằng trắng để giảm tải ISP 120fps
                     let lens = device.lensPosition
                     if device.isLockingFocusWithCustomLensPositionSupported {
                         device.setFocusModeLocked(lensPosition: lens, completionHandler: nil)
                     } else if device.isFocusModeSupported(.locked) {
                         device.focusMode = .locked
+                    }
+                    if device.isWhiteBalanceModeSupported(.locked) {
+                        device.whiteBalanceMode = .locked
                     }
                     device.isSubjectAreaChangeMonitoringEnabled = false
                     if device.position == .front {
@@ -1507,6 +1623,9 @@ public class CameraManager: NSObject, ObservableObject {
                 try device.lockForConfiguration()
                 if device.isFocusModeSupported(.continuousAutoFocus) {
                     device.focusMode = .continuousAutoFocus
+                }
+                if device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
+                    device.whiteBalanceMode = .continuousAutoWhiteBalance
                 }
                 if device.isAutoFocusRangeRestrictionSupported {
                     device.autoFocusRangeRestriction = .near
@@ -1671,11 +1790,13 @@ extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
             // Lấy timestamp phần cứng của frame từ sampleBuffer
             let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
 
-            // Log console mỗi 240 frames (~2s ở 120fps) — không cập nhật UI để tiết kiệm CPU.
+            // Log console chỉ chạy ở bản DEBUG để tránh tốn CPU format chuỗi + ghi os_log liên tục ở bản Release.
+            #if DEBUG
             _frameCounter += 1
             if _frameCounter % 240 == 1 {
                 print("[CameraManager] 📹 Pushed ~\(self._frameCounter) frames [\(self.currentDevicePosition == .front ? "Cam Trước" : "Cam Sau")], latest PTS=\(CMTimeGetSeconds(pts))s")
             }
+            #endif
 
             // Bọc trong objc exception handler để nếu liveSession đã bị dealloc, queue đầy, hoặc
             // bất kỳ lỗi nội bộ nào của LFLiveKit, ta nuốt exception thay vì crash toàn app.
@@ -1711,17 +1832,24 @@ extension CameraManager: LFLiveSessionDelegate {
             // để tương thích với các bản LFLiveKit không gửi callback .start.
             self.isStreamingAtomic = true
             DispatchQueue.main.async {
+                self.autoReconnectAttempt = 0
+                self.cancelAutoReconnect()
                 self.isConnecting = false
                 self.errorMessage = nil
                 self.isStreaming = true
             }
         case .error:
             print("[LFLive] Error — kết nối RTMP thất bại")
+            self.isStreamingAtomic = false
             DispatchQueue.main.async {
-                self.isStreamingAtomic = false
                 self.isConnecting = false
                 self.isStreaming = false
-                self.errorMessage = "Lỗi kết nối RTMP. Kiểm tra: (1) Server đang chạy? (2) IP/host đúng? (3) Nếu dùng 5G, phải có public URL / tunnel — không phải localhost."
+                if self.shouldKeepStreaming {
+                    self.errorMessage = "Mất kết nối RTMP, đang tự động nối lại..."
+                    self.scheduleAutoReconnect()
+                } else {
+                    self.errorMessage = "Lỗi kết nối RTMP. Kiểm tra: (1) Server đang chạy? (2) IP/host đúng? (3) Nếu dùng 5G, phải có public URL / tunnel — không phải localhost."
+                }
             }
         case .stop:
             print("[LFLive] Stop — đã dừng")
@@ -1729,6 +1857,9 @@ extension CameraManager: LFLiveSessionDelegate {
             DispatchQueue.main.async {
                 self.isConnecting = false
                 self.isStreaming = false
+                if self.shouldKeepStreaming {
+                    self.scheduleAutoReconnect()
+                }
             }
         case .refresh:
             // Case mới trong LFLiveState của bản LFLiveKit hiện tại — được bắn khi session tự
@@ -1742,27 +1873,29 @@ extension CameraManager: LFLiveSessionDelegate {
     }
 
     public func liveSession(_ session: LFLiveSession?, debugInfo: LFLiveDebug?) {
-        // Chữ ký cũ dùng `String?` nên Swift không coi đây là override của protocol
-        // `LFLiveSessionDelegate` (chỉ là 1 overload trùng tên) -> LFLiveKit gọi
-        // callback debug thật sự vẫn rơi vào no-op, chỉ sinh warning "does not match
-        // any requirement" chứ không fail build. Đổi type đúng `LFLiveDebug?` để hàm
-        // này thật sự implement protocol requirement.
+        #if DEBUG
         if let info = debugInfo {
-            // Không đoán tên field cụ thể của LFLiveDebug (khác nhau giữa các fork) — in
-            // trực tiếp object description để tránh lỗi "value of type LFLiveDebug has no
-            // member ...". Nếu cần chi tiết hơn, kiểm tra property có sẵn trong header
-            // LFLiveDebug.h của bản LFLiveKit đang dùng rồi truy cập trực tiếp.
             print("[LFLive debug] \(info)")
         }
+        #endif
     }
 
     public func liveSession(_ session: LFLiveSession?, errorCode: LFLiveSocketErrorCode, errorMessage msg: String?) {
+        if let s = session, let current = liveSession, s !== current {
+            print("[LFLive] Bỏ qua socket error [\(errorCode)] từ phiên cũ")
+            return
+        }
         print("[LFLive socket error] code=\(errorCode) msg=\(msg ?? "nil")")
         self.isStreamingAtomic = false
         DispatchQueue.main.async {
             self.isConnecting = false
             self.isStreaming = false
-            self.errorMessage = "Lỗi RTMP socket [\(errorCode)]: \(msg ?? "không rõ")"
+            if self.shouldKeepStreaming {
+                self.errorMessage = "Mất kết nối RTMP [\(errorCode)], đang tự động nối lại..."
+                self.scheduleAutoReconnect()
+            } else {
+                self.errorMessage = "Lỗi RTMP socket [\(errorCode)]: \(msg ?? "không rõ")"
+            }
         }
     }
 }

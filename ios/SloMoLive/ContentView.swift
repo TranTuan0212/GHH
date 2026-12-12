@@ -448,9 +448,20 @@ extension ContentView {
 
 
 
-    /// Thẻ trạng thái trên cùng: LIVE · FPS · bitrate · mạng · GPS + hạn dùng / user / mode.
+    private var thermalChipInfo: (text: String, color: Color)? {
+        switch cameraManager.thermalState {
+        case .nominal: return nil
+        case .fair: return ("Ấm", .yellow)
+        case .serious: return ("Nóng", .orange)
+        case .critical: return ("Quá nhiệt", .red)
+        @unknown default: return nil
+        }
+    }
+
+    /// Thẻ trạng thái trên cùng: LIVE · FPS · bitrate · mạng · nhiệt · GPS + hạn dùng / user / mode.
     private var liveStatusCard: some View {
         let net = networkChipInfo
+        let therm = thermalChipInfo
         let remaining = networkManager.getRemainingTimeText()
         let remainingColor: Color = remaining.contains("hết hạn") ? .red : .green
         return VStack(alignment: .leading, spacing: 6) {
@@ -470,6 +481,9 @@ extension ContentView {
                 StatusChip(text: String(format: "Q:%.2f", cameraManager.selectedQuality), color: .purple)
                 StatusChip(text: "\(cameraManager.selectedBitrateMbps)M", color: .mint)
                 StatusChip(icon: net.icon, text: net.text, color: net.color)
+                if let therm = therm {
+                    StatusChip(icon: "thermometer.medium", text: therm.text, color: therm.color)
+                }
                 if locationManager.lastKnownLocation != nil {
                     StatusChip(icon: "location.fill", color: .green)
                 }
@@ -831,13 +845,13 @@ extension ContentView {
                 let parts = stripped.split(separator: ":")
                 let host = String(parts[0])
                 let port = parts.count > 1 ? Int(parts[1]) ?? 1935 : 1935
-                cameraManager.configureRtmp(serverHost: host, port: port, streamKey: key)
-                cameraManager.startLiveStream()
-                locationManager.startTracking()
-                locationManager.onGpsUpdated = { lat, lng in
-                    networkManager.sendGPS(lat: lat, lng: lng)
-                }
                 DispatchQueue.main.async {
+                    self.cameraManager.configureRtmp(serverHost: host, port: port, streamKey: key)
+                    self.cameraManager.startLiveStream()
+                    self.locationManager.onGpsUpdated = { lat, lng in
+                        self.networkManager.sendGPS(lat: lat, lng: lng)
+                    }
+                    self.locationManager.startTracking()
                     self.showFakeBlackScreen()
                 }
             }
@@ -1048,6 +1062,7 @@ final class BlackScreenManager {
                 }
             }
             self.detachedSession = nil
+            CameraManager.current?.syncThermalStateToUI()
             UIScreen.main.brightness = self.previousBrightness
             UIApplication.shared.isIdleTimerDisabled = false
             VolumeObserver.shared.resetVolumeSliderToMid()
@@ -1263,6 +1278,8 @@ public class RoiSyncManager: ObservableObject {
     public var isStreaming: Bool = false
     /// Bitrate tối đa đang cấu hình cho encoder (Mbps), CameraManager cập nhật khi dựng phiên live.
     public var currentBitrateMbps: Double = Double(CameraManager.defaultBitrateMbps)
+    /// Trạng thái nhiệt độ phần cứng (nominal / fair / serious / critical) gửi kèm telemetry lên Web
+    public var currentThermalState: String = CameraManager.thermalCode(for: ProcessInfo.processInfo.thermalState)
 
     public func sendTelemetry(pingMs: Int) {
         let uid = NetworkManager.shared.currentUserId ?? ""
@@ -1277,6 +1294,7 @@ public class RoiSyncManager: ObservableObject {
                 "fps": fpsInt,
                 "bitrate": bitrateStr,
                 "ping": pingMs,
+                "thermalState": currentThermalState,
                 "isStreaming": isStreaming,
                 "timestamp": Int(Date().timeIntervalSince1970 * 1000)
             ]
@@ -1402,22 +1420,29 @@ public class RoiSyncManager: ObservableObject {
         }
     }
 
+    private func sendSinglePing() {
+        guard isConnected else { return }
+        let nowMs = Int(Date().timeIntervalSince1970 * 1000)
+        self.lastPingTimestamp = nowMs
+        let payload: [String: Any] = ["type": "ios_ping", "t": nowMs]
+        if let data = try? JSONSerialization.data(withJSONObject: payload),
+           let str = String(data: data, encoding: .utf8) {
+            self.webSocketTask?.send(.string(str)) { error in
+                if let error = error {
+                    #if DEBUG
+                    print("[RoiSyncManager] Send ping failed: \(error.localizedDescription)")
+                    #endif
+                }
+            }
+        }
+    }
+
     private func startPingTimer() {
         stopPingTimer()
         DispatchQueue.main.async { [weak self] in
-            self?.pingTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
-                guard let self = self, self.isConnected else { return }
-                let nowMs = Int(Date().timeIntervalSince1970 * 1000)
-                self.lastPingTimestamp = nowMs
-                let payload: [String: Any] = ["type": "ios_ping", "t": nowMs]
-                if let data = try? JSONSerialization.data(withJSONObject: payload),
-                   let str = String(data: data, encoding: .utf8) {
-                    self.webSocketTask?.send(.string(str)) { error in
-                        if let error = error {
-                            print("[RoiSyncManager] Send ping failed: \(error.localizedDescription)")
-                        }
-                    }
-                }
+            // Giãn nhịp ping từ 2s -> 15s để giảm đánh thức CPU/Modem 7.5x khi live thời gian dài
+            self?.pingTimer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: true) { [weak self] _ in
+                self?.sendSinglePing()
             }
         }
     }
@@ -1465,6 +1490,7 @@ public class RoiSyncManager: ObservableObject {
                            let str = String(data: data, encoding: .utf8) {
                             self.webSocketTask?.send(.string(str)) { _ in }
                         }
+                        self.sendSinglePing()
                     }
                 }
                 switch message {

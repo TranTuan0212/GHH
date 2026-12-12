@@ -1,3 +1,23 @@
+## [2026-12-12] Tối ưu mát máy sâu & Tự nối lại RTMP vô hạn cho iOS App Live Server 1 (`ios/SloMoLive`) — giữ nguyên full chất lượng `1080p120` 8–12 Mbps
+- **Yêu cầu**: Đảm bảo iPhone luôn mát máy khi live thời gian dài (kể cả khi chọn `1080p @ 120fps` full bitrate `8–12 Mbps` mà không giảm bitrate), đồng thời tránh chết live ngầm khi rớt 4G/Wi-Fi quá 30 giây.
+- **Nguyên nhân gốc đã kiểm chứng trên code thật (`E:\iosapp` nhánh `server1-local`)**:
+  1. `CameraManager.swift`: mở `AVAudioSession (.playAndRecord, .videoRecording)` + `.captureMaskAudioInputVideo` thu micro 48kHz & mã hóa AAC liên tục (kể cả tự kích hoạt lại trên `didBecomeActive`/`routeChange`/`interruption`), trong khi `server/src/mediaServer.ts` (`L115, L269, L326`) đều đặt `-an` vứt bỏ 100% âm thanh.
+  2. `LocationManager.swift`: chạy `startUpdatingLocation()` + `Timer` mỗi `5.0s` bắn HTTP POST `/api/stream/gps` liên tục suốt buổi live (và gọi trên background thread từ completion của `URLSession`).
+  3. `CameraManager.swift` + `ContentView.swift`: `CMMotionManager` quét gia tốc `5Hz (0.2s)` lên main thread suốt lúc đang live; `RoiSyncManager.pingTimer` gửi WebSocket ping mỗi `2.0s`; chưa tắt `isGeometricDistortionCorrectionEnabled`, chưa khóa AWB khi khóa nét, còn `print()` trong vòng lặp 120fps & `debugInfo` ở bản Release; `LFLiveSession` chỉ thử nối lại `15 × 2s = 30s` rồi dừng hẳn; chưa theo dõi `ProcessInfo.thermalState`.
+- **Cách sửa ĐÚNG** (chỉ sửa 3 file trong `ios/SloMoLive/`, giữ nguyên toàn bộ bản vá `0579b5a` & không đụng `Podfile`/Server 2):
+  1. `ios/SloMoLive/CameraManager.swift`:
+     - Chuyển `LFLiveSession` sang `captureType: .inputMaskVideo` + `session.muted = true` (giữ dummy `LFLiveAudioConfiguration.default()` tránh crash `NSException` của `LFLiveKit`, Podfile đã vá `hasCaptureAudio = YES` trên keyframe đầu); bỏ gọi `configureAndActivateAudioSession()` / `requestAudioPermissionIfNeeded()` & 3 observer tự mở lại micro (giữ nguyên `VolumeObserver` `.playback` để phím cứng âm lượng hoạt động bình thường).
+     - Dừng `pauseMotionUpdates()` ngay khi bấm Live, khôi phục khi dừng Live nếu camera còn mở.
+     - Tắt `isGeometricDistortionCorrectionEnabled = false` & `automaticallyEnablesLowLightBoostWhenAvailable = false` ở cả cam sau lẫn `switchCamera()`; khóa luôn `whiteBalanceMode = .locked` khi khóa nét và nhả `.continuousAutoWhiteBalance` khi mở khóa; bọc `#if DEBUG` cho log trong `captureOutput` và `debugInfo`.
+     - Thêm giám sát `ProcessInfo.thermalStateDidChangeNotification` (`thermalState`, `thermalCode(for:)`, `syncThermalStateToUI()`) đẩy sang `RoiSyncManager.currentThermalState` (chỉ cảnh báo, không tự hạ phân giải/bitrate; không re-render UI khi màn hình đen đang bật).
+     - Thêm tự động nối lại RTMP vô hạn theo `NetworkMonitor` (`shouldKeepStreaming`, `sessionAttemptId`, backoff `3s→5s→8s→12s→15s`, dừng thử khi mất mạng hoàn toàn và nối lại sau `1.5s` ngay khi có mạng trở lại; bổ sung guard `s !== current` cho `liveSession(_:errorCode:errorMessage:)`).
+  2. `ios/SloMoLive/LocationManager.swift`:
+     - Bỏ `startUpdatingLocation()` + timer 5s liên tục; dùng `requestLocation()` 1 lần khi bắt đầu Live + kiểm tra nhẹ mỗi `120s` trên Main RunLoop (chỉ gửi HTTP POST nếu chưa gửi hoặc máy di chuyển `>= 80m` cách tối thiểu `60s`), bổ sung `locationManager(_:didFailWithError:)`, tắt `allowsBackgroundLocationUpdates`.
+  3. `ios/SloMoLive/ContentView.swift`:
+     - Giãn `RoiSyncManager.pingTimer` từ `2.0s → 15.0s` (gửi 1 ping ngay lúc kết nối WebSocket), đính kèm `"thermalState"` trong `device_telemetry`; hiển thị chip nhiệt độ trên `liveStatusCard` khi máy lên `Ấm / Nóng / Quá nhiệt`; đồng bộ `toggleLive()` trên main queue & đặt `onGpsUpdated` trước `startTracking()`.
+- **KHÔNG ĐƯỢC làm lại**: Không truyền `nil` vào `audioConfiguration` của `LFLiveSession` (gây `NSException` SIGABRT); không gọi `requestLocation()` mà thiếu `locationManager(_:didFailWithError:)`; không bỏ `VolumeObserver` `.playback` session; không kích hoạt lại `.playAndRecord` khi server đang `-an`.
+- **Kiểm chứng**: Chạy bộ kiểm tra tĩnh Swift 5 lexer + UTF-8 (0 BOM) + cân bằng `#if` + 17 assertions chức năng & hồi quy `0579b5a` trên đủ 3 file (`CameraManager.swift` 1.910 dòng, `LocationManager.swift` 112 dòng, `ContentView.swift` 2.699 dòng): **PASS 100%**. *(Chưa build Xcode/Codemagic trên Windows; cần commit & push để Codemagic build `.ipa` test trên iPhone thật.)*
+
 ## [2026-12-12] Sửa delay Live sau khi Hẹn Slow quay lại & Tản nhiệt iPhone Server 1 khi dùng Zoom
 - **Triệu chứng**:
   1. Trên Web Server 1, mỗi lần Hẹn Slow xong quay về Live thì luồng Live bị trễ (delay) rất nhiều.
