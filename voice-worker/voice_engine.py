@@ -1544,23 +1544,25 @@ class VoiceSessionProcessor:
                 owner_boost = boosted
 
             # Per-word log-prob gate (stricter for solo conversational words like "dạ"/"bỏ"/"tư" & right after chatter)
-            min_lp = sens.zip_ace_subword_min_lp if wsp.word in ACE_MULTI_SUBWORD_WORDS else sens.zip_core_min_lp
-            if len(uncomm_words) <= 1 and wsp.word in SOLO_CHATTER_PRONE_WORDS:
-                min_lp = max(min_lp, -1.15 if sens.name == "sensitive" else -0.95)
-            if is_ambient_faint:
-                min_lp = max(min_lp, -0.70)
-            elif in_chatter_cooldown:
-                min_lp = max(min_lp, -1.25)
-            else:
-                if owner_boost:
-                    min_lp -= 0.25
-                if (
-                    w_pk >= 0.08
-                    and w_room_snr >= 7.0
-                    and wsp.word not in SOLO_CHATTER_PRONE_WORDS
-                ):
-                    min_lp -= 0.45
+            def _calc_min_lp(word_txt: str) -> float:
+                mlp = sens.zip_ace_subword_min_lp if word_txt in ACE_MULTI_SUBWORD_WORDS else sens.zip_core_min_lp
+                if len(uncomm_words) <= 1 and word_txt in SOLO_CHATTER_PRONE_WORDS:
+                    mlp = max(mlp, -1.15 if sens.name == "sensitive" else -0.95)
+                if is_ambient_faint:
+                    mlp = max(mlp, -0.70)
+                elif in_chatter_cooldown:
+                    if w_pk >= 0.12 and w_room_snr >= 7.0 and word_txt not in SOLO_CHATTER_PRONE_WORDS:
+                        mlp = max(mlp, -1.85)
+                    else:
+                        mlp = max(mlp, -1.25)
+                else:
+                    if owner_boost:
+                        mlp -= 0.25
+                    if w_pk >= 0.08 and w_room_snr >= 7.0 and word_txt not in SOLO_CHATTER_PRONE_WORDS:
+                        mlp -= 0.45
+                return mlp
 
+            min_lp = _calc_min_lp(wsp.word)
             card_val = active_word_map[wsp.word]
             is_custom_alias = wsp.word not in CORE_CARD_WORD_MAP
 
@@ -1574,15 +1576,58 @@ class VoiceSessionProcessor:
                     related_echo = (prev_val == card_val) or (prev_val == "__hidden__" and wsp.word in {"k", "c"})
                     if related_echo and gap_tail <= int(SAMPLE_RATE_16K * 0.55) and not self._has_energy_valley_between(prev_mid, abs_mid):
                         is_trailing_echo = True
-                if is_old_token:
-                    max_committed_abs = max(max_committed_abs, word_advance)
-                    if not is_trailing_echo:
-                        events.append({
-                            "type": "rejected",
-                            "reason": f'Mơ hồ ("{wsp.word}", lp={wsp.avg_log_prob:.2f} < {min_lp:.2f})',
-                            "rms": round(w_pk, 5),
-                        })
-                continue
+
+                rescued_wsp: Optional[WordSpan] = None
+                can_isolate_rescue = (
+                    not force_isolated
+                    and is_old_token
+                    and not is_trailing_echo
+                    and not is_ambient_faint
+                    and w_pk >= 0.05
+                    and (has_recent_context or window_has_prior_commit or emitted_any or idx > 0)
+                )
+                if can_isolate_rescue:
+                    iso_start = max(self._ring_base_sample, self._last_emitted_end_sample + 160, abs_start - 1600)
+                    if next_abs_s is not None and next_abs_s > abs_end + 480:
+                        iso_end = min(win_end, max(acoustic_end + 1600, next_abs_s - 160))
+                    else:
+                        iso_end = win_end
+                    iso_clean = self._slice_abs(self._clean_ring, iso_start, iso_end)
+                    if len(iso_clean) >= int(SAMPLE_RATE_16K * 0.14):
+                        iso_dec = self.models.decode_words_with_timestamps(
+                            iso_clean,
+                            pad_count=960,
+                            max_gain=sens.zip_max_decode_gain,
+                        )
+                        if iso_dec.words:
+                            iso_hits = sum(1 for w in iso_dec.words if w.word in active_word_map)
+                            if len(iso_dec.words) == 1 or (iso_hits / len(iso_dec.words)) >= 0.65:
+                                cand_rw = max(
+                                    (w for w in iso_dec.words if w.word in active_word_map),
+                                    key=lambda w: w.avg_log_prob,
+                                    default=None,
+                                )
+                                if cand_rw is not None:
+                                    r_min_lp = _calc_min_lp(cand_rw.word)
+                                    same_card = active_word_map[cand_rw.word] == card_val
+                                    min_req = r_min_lp if same_card else max(r_min_lp, -0.80)
+                                    if (not cand_rw.has_log_prob) or cand_rw.avg_log_prob >= min_req:
+                                        rescued_wsp = cand_rw
+
+                if rescued_wsp is not None:
+                    wsp = rescued_wsp
+                    card_val = active_word_map[wsp.word]
+                    is_custom_alias = wsp.word not in CORE_CARD_WORD_MAP
+                else:
+                    if is_old_token:
+                        max_committed_abs = max(max_committed_abs, word_advance)
+                        if not is_trailing_echo:
+                            events.append({
+                                "type": "rejected",
+                                "reason": f'Mơ hồ ("{wsp.word}", lp={wsp.avg_log_prob:.2f} < {min_lp:.2f})',
+                                "rms": round(w_pk, 5),
+                            })
+                    continue
 
             # 2-Tick Stability Consensus during progressive streaming:
             # Eliminates mid-syllable prefix hallucinations ("bồi" -> "bốn" + "bồi") and 1-tick spikes ("ba", "đầm đầm").

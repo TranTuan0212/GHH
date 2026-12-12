@@ -1,3 +1,14 @@
+## [2026-12-13] Giải Cứu Tách Ngữ Cảnh Trước Khi Chặn `Mơ hồ` & Nới Cooldown Khi Đọc To Sát Mic
+- **Triệu chứng thực tế từ người dùng (`04:49` trên bản `3b610d1`)**:
+  1. Khi đọc nối tiếp qua chữ `"ca"` rồi tới `"không"` (`rms=0.1511`), Zipformer trong cửa sổ còn ngữ cảnh cũ bị kéo tụt `lp` xuống `-2.62` (`< -2.00`). Vì `"ca"` ở ngay trước đã chốt (`emitted_any=True`), nhánh fallback `force_isolated=True` cuối `_decode_and_commit` (`and not emitted_any`) không chạy → `"không"` bị chặn `Mơ hồ` và bị `_committed_until_sample` nuốt mất.
+  2. Tương tự ở nhánh stream khi chữ ngay sau ngữ cảnh cũ già hơn `0.75s` (`is_old_token=True`, vd `47.m4a lp=-2.23`) hoặc ngay sau câu nói chuyện `< 1.0s` khi đọc to (`rms >= 0.12`, `lp=-1.81`).
+- **Cách sửa ĐÚNG (`e:\iosapp\voice-worker\voice_engine.py`, không add sẵn `"bụng"`/`"ông"`/`"tạm"`)**:
+  1. Gom logic ngưỡng thành helper `_calc_min_lp`; khi `in_chatter_cooldown` nhưng người dùng đọc to và rõ trực tiếp sát mic (`w_pk >= 0.12`, `w_room_snr >= 7.0`, trừ `SOLO_CHATTER_PRONE_WORDS`), cho phép `min_lp` tới **`-1.85`** thay vì kẹp `-1.25`.
+  2. Ngay tại nhánh sắp chặn `Mơ hồ` (`lp < min_lp`, `is_old_token=True`, `not is_trailing_echo`, `not is_ambient_faint`, `w_pk >= 0.05`) mà trước đó có ngữ cảnh cũ/từ khác (`has_recent_context or window_has_prior_commit or emitted_any or idx > 0`), cắt riêng lát audio của từ đó trở đi (`[max(_last_emitted_end_sample + 10ms, abs_start - 100ms) : iso_end]`) giải mã độc lập 1 lần (chỉ cứu khi giữ đúng tỷ lệ từ bài `>= 65%` và vượt `min_lp` độc lập) rồi đi qua đúng kiểm tra chống trùng / 2-nhịp chuẩn.
+- **Kiểm chứng sau chỉnh sửa cuối**:
+  - `46.m4a`: **`14/14` `K`**, `47.m4a`: **`13/13` `0` (`0` lần `Mơ hồ`, cứu sạch cả `seq 9` và `seq 13`!)**, `3_gia_48k.wav`: **`7/7` `K` (`0` bị chặn)**.
+  - `bench_v3_fast.py`: `rec_48` & `rec_48+FAN8dB (600Hz)` **16/16 EXACT**, `rec_48 0.75x` **16/16**, `rec_45` **20/20**, `rec_34_mot (apple_hw)` tăng `7/10 → 8/10`, `26 OOV` **0 FP**, `Continuous Chatter` **0/12**, `20s` phòng+thở/đập **0 FP**, `10s` quạt **0 FP**.
+
 ## [2026-12-13] Vá Chặn Oan `"già"` Do Cooldown Hội Thoại & Lọc Token Đuôi/Lặp Đè Của `"không"` / `"k"`
 - **Triệu chứng thực tế từ người dùng**:
   1. Đang đọc liên tiếp `"bồi" -> "đầm" -> "già" -> "không"` thì `"già"` bị chặn bởi `Mơ hồ ("già", lp=-0.98 < -0.95) (rms=0.1442)` rồi ngay sau đó lại nhận `"không"`.
