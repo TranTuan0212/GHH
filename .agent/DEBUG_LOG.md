@@ -1,3 +1,17 @@
+## [2026-12-13] Kiến Trúc 2 Luồng Cắt So Le Chữ W (`Full Staggered Dual-Window W-Decoder`)
+- **Yêu cầu từ người dùng**: Chạy 2 cửa sổ cắt so le gối đầu lệch pha kiểu chữ W (`Cut A + Cut B`) để khi chữ bị cắt đứt/méo ở biên của luồng A thì nằm trọn giữa lòng luồng B (và ngược lại), hợp nhất thông minh tránh nhảy đúp.
+- **Cách triển khai ([voice_engine.py](file:///e:/iosapp/voice-worker/voice_engine.py))**:
+  1. Tách trình đánh giá chỉ-đọc `_eval_window(...)`: đánh giá độc lập 1 cửa sổ `[win_start .. win_end]` với đủ chốt năng lượng, `roomSNR`, `ownerLock`, chống hội thoại (`card_hits >= 65%`, `has_nearby_oov`), `in_card_sequence` (`-2.75`), `is_trailing_echo`, và giải cứu tách riêng.
+  2. Trong `_decode_and_commit`: chạy **Cut A (`win_start_a` giữ ngữ cảnh tối đa 1.4s)** và **Cut B (`win_start_b` lệch pha sau đỉnh từ vừa chốt `>= _committed_until_sample - 20ms`, hoặc cắt ngay sau chữ đầu tiên khi chưa có ngữ cảnh trước, hoặc nới `-100ms` đầu âm)** — chặn không cho Cut B lùi sâu vào đuôi từ đã chốt để tránh ảo `"không"` ở cuối `rec_45`.
+  3. **W-Merger hợp nhất Cut A & Cut B**:
+     - Gộp ứng viên trùng cùng lá trong `<= 0.24s` (hoặc `<= 0.42s` giữa khác luồng A/B khi không có thung lũng năng lượng `_has_energy_valley_between`) → mỗi chữ chỉ phát đúng 1 lần; với khác lá đè cùng vùng `<= 0.22s` giữa A/B không có thung lũng thì giữ lá có `avg_lp` vượt trội hơn (`>= +0.25`).
+     - Chống lọt hội thoại từ Cut B cắt lẻ: nếu Cut A đã bắt cụm nói chuyện (`chatter_reason`), Cut B chỉ thắng nếu trả `>= 2` từ và `100%` là bài rõ (`>= -1.20`).
+     - Không in log `rejected` thừa khi luồng còn lại đã cứu đúng lá tại vùng `<= 0.26s`.
+- **Kiểm chứng thực nghiệm sau chỉnh sửa cuối**:
+  - `47.m4a` (`orig` & `loud`): tăng vọt lên **`25/25` `0` (`99%`, `0` lần `Mơ hồ`)**; `46.m4a`: **`14/14` `K`**; `3_gia_48k.wav`: `discord=12`, `apple_hw=13` `K`.
+  - `bench_v3_fast.py`: `rec_48` & `rec_48+FAN8dB (600Hz)` & `rec_48 0.65x` & `rec_48 0.75x` **đều đạt `16/16 EXACT`** cả Discord lẫn AppleHW (`phantom_4=False`); `rec_45` **20/20**; `rec_32/34/36/37` đồng loạt **12/12** cả Discord lẫn AppleHW; `rec_49_fast30` **`30/30` (AppleHW)** & `27/30` (Discord); **`26 OOV` `0 FP`**, **`Continuous Chatter` `0/12`**, **`20s` phòng+thở/đập `0 FP`**, **`10s` quạt `0 FP`**.
+  - `test_e2e_voice_and_top3.py`: **PASSED 100%**.
+
 ## [2026-12-13] Vá Cờ `window_has_prior_commit` Nuốt Im Lặng Lá Mới Ở Đầu Cửa Sổ (`05:34` Mất `"sáu"` Sau `"bảy"`)
 - **Triệu chứng thực tế (`05:34:37`)**: Lượt `05:32` ăn đủ `12/12` (`7 6 9 8 k 3 5 không 2 j 10 Q`), nhưng lượt `05:34` sau khi chốt `final:bảy` (`37.543`) tới `final:chín` (`38.878`) lại bị mất trắng lá `"sáu"` ở giữa mà **không hề có log `🛡️ Chặn`**.
 - **Nguyên nhân gốc ([voice_engine.py](file:///e:/iosapp/voice-worker/voice_engine.py#L1292-L1325))**: `window_has_prior_commit` chỉ kiểm tra `_last_emitted_end_sample >= win_start - 60ms` rồi bỏ qua thẳng `dec.words[0]` (khi `start_sec <= 0.02`). Khi cửa sổ mới mở sát sau từ cũ nên từ cũ không còn trong cửa sổ và `words[0]` chính là từ mới (`"sáu"`), code vẫn tưởng `words[0]` là từ cũ (`"bảy"`) nên bỏ qua im lặng và nhảy luôn sang `words[1]` (`"chín"`).
