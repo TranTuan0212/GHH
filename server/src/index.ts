@@ -7,7 +7,7 @@ import fs from 'fs';
 import { Server as SocketIOServer } from 'socket.io';
 import { WebSocketServer, WebSocket as WsWebSocket } from 'ws';
 import jwt from 'jsonwebtoken';
-import { authRouter, JWT_SECRET } from './routes/auth';
+import { authRouter, authMiddleware, AuthRequest, JWT_SECRET } from './routes/auth';
 import { adminRouter } from './routes/admin';
 import { streamRouter, setSocketServer } from './routes/stream';
 import { licenseRouter } from './routes/license';
@@ -64,6 +64,52 @@ interface LiveRoundResultPayload {
 const roomLiveCards = new Map<string, string[]>();
 const roomRoundResults = new Map<string, LiveRoundResultPayload>();
 const roomVoiceMicStatus = new Map<string, VoiceMicStatusPayload>();
+const roomAppInputSockets = new Map<string, Set<string>>();
+
+function broadcastAppInputStatus(roomId: string) {
+  const count = roomAppInputSockets.get(roomId)?.size || 0;
+  io.to(`room_${roomId}`).emit('app_input_status', {
+    roomId,
+    connected: count > 0,
+    count,
+    updatedAt: Date.now()
+  });
+}
+
+function applyRoundResultUpdate(targetRoomId: string, data: any): LiveRoundResultPayload | null {
+  const rawTop = Array.isArray(data?.topPlayers) ? data.topPlayers : [];
+  const topPlayers: LiveTopPlayerItem[] = rawTop.slice(0, 3).map((p: any, idx: number) => ({
+    rank: typeof p?.rank === 'number' ? p.rank : idx + 1,
+    name: String(p?.name || `Tụ ${idx + 1}`),
+    resultTitle: String(p?.resultTitle || ''),
+    resultDetail: String(p?.resultDetail || ''),
+    score: typeof p?.score === 'number' ? p.score : 0,
+    cards: Array.isArray(p?.cards) ? p.cards.map((c: any) => String(c)) : [],
+    isLung: Boolean(p?.isLung)
+  }));
+
+  if (topPlayers.length === 0) {
+    roomRoundResults.delete(targetRoomId);
+    io.to(`room_${targetRoomId}`).emit('round_result_cleared', { roomId: targetRoomId });
+    return null;
+  }
+
+  const payload: LiveRoundResultPayload = {
+    roomId: targetRoomId,
+    gameType: String(data?.gameType || ''),
+    showdownSummary: String(data?.showdownSummary || ''),
+    topPlayers,
+    totalPlayers: typeof data?.totalPlayers === 'number' ? data.totalPlayers : topPlayers.length,
+    timestamp: Date.now()
+  };
+
+  roomRoundResults.set(targetRoomId, payload);
+  io.to(`room_${targetRoomId}`).emit('round_result_updated', payload);
+  console.log(
+    `[LiveSync] 🏆 Top 3 updated room=${targetRoomId} game=${payload.gameType} top=${topPlayers.map((p) => `#${p.rank}:${p.name}(${p.resultTitle})`).join(', ')}`
+  );
+  return payload;
+}
 
 const voiceRelay = attachVoiceWebSocketRelay(server, io, {
   onCardRecognized: (ev) => {
@@ -255,6 +301,32 @@ app.get('/api/voice/health', async (_req, res) => {
     error: status.error || null,
     serverTime: Date.now()
   });
+});
+
+// HTTP fallback đáng tin cậy 100% để App Nhập đẩy Top 3 nhà cao nhất lên Web Server1 kể cả khi Socket.IO vừa rớt/nối lại
+app.post('/api/voice/round-result', authMiddleware, (req: AuthRequest, res) => {
+  const user = req.user;
+  if (!user) return res.status(401).json({ error: 'Unauthorized' });
+  const reqRoomId = typeof req.body?.roomId === 'string' ? req.body.roomId : '';
+  const targetRoomId = user.role === 'ADMIN' && reqRoomId ? reqRoomId : user.id;
+  if (user.role !== 'ADMIN' && user.id !== targetRoomId) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
+  const payload = applyRoundResultUpdate(targetRoomId, req.body);
+  res.json({ ok: true, roomId: targetRoomId, roundResult: payload });
+});
+
+app.post('/api/voice/round-result/clear', authMiddleware, (req: AuthRequest, res) => {
+  const user = req.user;
+  if (!user) return res.status(401).json({ error: 'Unauthorized' });
+  const reqRoomId = typeof req.body?.roomId === 'string' ? req.body.roomId : '';
+  const targetRoomId = user.role === 'ADMIN' && reqRoomId ? reqRoomId : user.id;
+  if (user.role !== 'ADMIN' && user.id !== targetRoomId) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
+  roomRoundResults.delete(targetRoomId);
+  io.to(`room_${targetRoomId}`).emit('round_result_cleared', { roomId: targetRoomId });
+  res.json({ ok: true, roomId: targetRoomId });
 });
 
 // Server Info (returns detected host LAN IP addresses for mobile app connection)
@@ -623,13 +695,23 @@ io.on('connection', (socket) => {
     (socket as any)._isViewer = false;
 
     const isAdmin = user.role === 'ADMIN';
+    const isMobileApp = user.platform === 'mobile';
 
-    // Giới hạn tối đa 2 thiết bị Web cùng mở xem và điều khiển phòng A (Chỉ Admin mới được miễn giới hạn)
-    if (!isAdmin) {
+    // Dọn tracking App Nhập ở phòng cũ nếu có
+    const prevAppRoom = (socket as any)._appInputRoomId as string | undefined;
+    if (prevAppRoom) {
+      roomAppInputSockets.get(prevAppRoom)?.delete(socket.id);
+      if (roomAppInputSockets.get(prevAppRoom)?.size === 0) roomAppInputSockets.delete(prevAppRoom);
+      broadcastAppInputStatus(prevAppRoom);
+      (socket as any)._appInputRoomId = undefined;
+    }
+
+    // Giới hạn tối đa 2 thiết bị WEB cùng mở xem phòng (Miễn giới hạn cho Admin VÀ App Nhập iOS mobile để không bao giờ bị đá mất đồng bộ!)
+    if (!isAdmin && !isMobileApp) {
       if (!roomViewers.has(roomId)) roomViewers.set(roomId, new Map());
       const viewers = roomViewers.get(roomId)!;
       if (viewers.size >= MAX_VIEWERS_PER_ROOM) {
-        console.log(`[Socket] Phòng ${roomId} đã đủ tối đa ${MAX_VIEWERS_PER_ROOM} người xem/điều khiển. Từ chối ${socket.id}`);
+        console.log(`[Socket] Phòng ${roomId} đã đủ tối đa ${MAX_VIEWERS_PER_ROOM} người xem Web. Từ chối ${socket.id}`);
         socket.emit('viewer_limit_reached', { max: MAX_VIEWERS_PER_ROOM, current: viewers.size });
         socket.disconnect(true);
         return;
@@ -637,10 +719,17 @@ io.on('connection', (socket) => {
       viewers.set(socket.id, user.id);
       (socket as any)._viewerRoomId = roomId;
       (socket as any)._isViewer = true;
-      console.log(`[Socket] Người dùng ${user.username} (${socket.id}) vào phòng ${roomId}: ${viewers.size}/${MAX_VIEWERS_PER_ROOM}`);
+      console.log(`[Socket] Web Viewer ${user.username} (${socket.id}) vào phòng ${roomId}: ${viewers.size}/${MAX_VIEWERS_PER_ROOM}`);
     }
 
     socket.join(`room_${roomId}`);
+    if (isMobileApp) {
+      if (!roomAppInputSockets.has(roomId)) roomAppInputSockets.set(roomId, new Set());
+      roomAppInputSockets.get(roomId)!.add(socket.id);
+      (socket as any)._appInputRoomId = roomId;
+      broadcastAppInputStatus(roomId);
+      console.log(`[Socket] 📱 App Nhập ${user.username} (${socket.id}) đã vào phòng ${roomId}`);
+    }
     if (isAdmin) {
       socket.join('room_admin');
     }
@@ -662,6 +751,7 @@ io.on('connection', (socket) => {
       liveCards: roomLiveCards.get(roomId) || [],
       roundResult: roomRoundResults.get(roomId) || null,
       voiceMicStatus: roomVoiceMicStatus.get(roomId) || null,
+      appInputConnected: (roomAppInputSockets.get(roomId)?.size || 0) > 0,
       groupNames: db.getGroupNames(roomId),
       serverIps: ips,
       serverUrl: `http://${primaryIp}:${PORT}`,
@@ -811,35 +901,7 @@ io.on('connection', (socket) => {
     if (!user || !data) return;
     const targetRoomId = (user.role === 'ADMIN' && data?.roomId) ? data.roomId : user.id;
     if (!canControlRoom(targetRoomId)) return;
-
-    const rawTop = Array.isArray(data.topPlayers) ? data.topPlayers : [];
-    const topPlayers: LiveTopPlayerItem[] = rawTop.slice(0, 3).map((p: any, idx: number) => ({
-      rank: typeof p?.rank === 'number' ? p.rank : idx + 1,
-      name: String(p?.name || `Tụ ${idx + 1}`),
-      resultTitle: String(p?.resultTitle || ''),
-      resultDetail: String(p?.resultDetail || ''),
-      score: typeof p?.score === 'number' ? p.score : 0,
-      cards: Array.isArray(p?.cards) ? p.cards.map((c: any) => String(c)) : [],
-      isLung: Boolean(p?.isLung)
-    }));
-
-    if (topPlayers.length === 0) {
-      roomRoundResults.delete(targetRoomId);
-      io.to(`room_${targetRoomId}`).emit('round_result_cleared', { roomId: targetRoomId });
-      return;
-    }
-
-    const payload: LiveRoundResultPayload = {
-      roomId: targetRoomId,
-      gameType: String(data.gameType || ''),
-      showdownSummary: String(data.showdownSummary || ''),
-      topPlayers,
-      totalPlayers: typeof data.totalPlayers === 'number' ? data.totalPlayers : topPlayers.length,
-      timestamp: Date.now()
-    };
-
-    roomRoundResults.set(targetRoomId, payload);
-    io.to(`room_${targetRoomId}`).emit('round_result_updated', payload);
+    applyRoundResultUpdate(targetRoomId, data);
   });
 
   socket.on('live_round_result_clear', (data?: { roomId?: string }) => {
@@ -948,6 +1010,15 @@ io.on('connection', (socket) => {
   });
 
   socket.on('disconnect', () => {
+    const appRoomId = (socket as any)._appInputRoomId as string | undefined;
+    if (appRoomId) {
+      const appSet = roomAppInputSockets.get(appRoomId);
+      if (appSet) {
+        appSet.delete(socket.id);
+        if (appSet.size === 0) roomAppInputSockets.delete(appRoomId);
+      }
+      broadcastAppInputStatus(appRoomId);
+    }
     const roomId = (socket as any)._viewerRoomId as string | undefined;
     if (roomId && (socket as any)._isViewer) {
       const viewers = roomViewers.get(roomId);

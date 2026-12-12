@@ -1,3 +1,32 @@
+## [2026-12-13] Nâng cấp Server1 Voice AI v2 (Rolling-Context Progressive ASR + Discord 16kHz + Miễn giới hạn phòng cho App Nhập + HTTP Fallback Top 3)
+- **Triệu chứng thực tế từ người dùng**:
+  1. Lá bài / kết quả không đồng bộ chắc chắn giữa Web ↔ App Nhập và Top 3 không phải lúc nào cũng lên được Web Server.
+  2. Khi nói bị đồng bộ chậm (dồn trễ) và đọc nhanh bị nhảy/sót số.
+- **Nguyên nhân gốc đã chứng minh bằng code & trace thực nghiệm**:
+  1. **App Nhập bị đá khỏi phòng Socket.IO (`server/src/index.ts`)**: `MAX_VIEWERS_PER_ROOM = 2` áp cho mọi client `!isAdmin`, kể cả `user.platform === 'mobile'` (App Nhập iOS) → mở 2 tab Web là App Nhập bị `socket.disconnect(true)` nên mất đồng bộ lá bài & không gửi được Top 3.
+  2. **Nghẽn hàng đợi & băng thông 48kHz (`voice-worker/server.py`, `voice_engine.py`)**: Gửi `48kHz` (`96 KB/s`) + chạy `DPDFNet2 48kHz HR` (`6.87ms/20ms`, `RTF=0.344`) nối tiếp qua `session_lock` từng gói 20ms gây dồn trễ; đồng thời đợi lặng cuối hơi (`160ms`) rồi mới decode cả chuỗi dài, và quy tắc cũ `all(w in CORE_CARD_WORD_MAP)` vứt sạch cả đợt đọc nhanh chỉ vì 1 chữ lệch.
+  3. **Trùng `seq` sau reconnect (`GameViewModel.swift`)**: `recentServerVoiceSeqs: Set<Int>` chỉ lưu số `seq` không kèm `voiceSessionId`, nên khi mic reconnect hoặc sang ván mới/dùng 2 iPhone, các lá `seq=1,2,3...` bị nuốt âm thầm.
+  4. **Lỗi watermark Rolling-Context v2 đã bắt bằng trace (`task-401`, `task-416`)**:
+     - `sherpa-onnx` Zipformer transducer **luôn ghim `timestamps[0] = 0.0` (`win_start`)** cho token đầu tiên của cửa sổ → kiểm tra năng lượng quanh `0.0` rơi vào khoảng lặng đầu file làm mất lá đầu tiên (`A` của `rec_48`, `5` của `rec_49`).
+     - Gán `_committed_until_sample = win_end` ở `is_final_pause=True` nhảy lố qua đầu âm của từ kế tiếp (`già` 10.87s vs 10.88s, `không` 11.44s vs 11.45s, `chín` 16.07s vs 16.13s).
+- **Cách sửa ĐÚNG**:
+  1. `voice-worker/voice_engine.py`: Chuyển sang **Rolling-Context Progressive ASR v2** (`decode_words_with_timestamps`, cửa sổ ngữ cảnh ~2.6s giải mã mỗi `192ms` ngay trong lúc đang nói liên tục, chốt từng lá ngay khi ổn định >= `240ms`), mặc định **`16kHz` + `DPDFNet2 16kHz` (`dpdfnet2.onnx`, `3.95ms/20ms` — nhanh gấp 2× CPU & nhẹ gấp 3× mạng)**; thêm `voiceSessionId` trên mỗi sự kiện; xử lý riêng `token[0]` mới (`est_start = speech_start`) khi chưa có từ nào commit trong cửa sổ; **KHÔNG BAO GIỜ** gán `_committed_until_sample = win_end` (chỉ tịnh tiến tới `abs_end + 50ms` của từ đã chốt); mở rộng quy tắc chống nói chuyện sang `>= 60%` từ bài trên cửa sổ ngữ cảnh (`dec.words`).
+  2. `voice-worker/server.py`: Thay `session_lock` từng gói 20ms bằng hàng đợi **Strict-FIFO Coalescing `deque`** gom các gói binary PCM liền kề thành 1 batch `bytearray` (triệt tiêu 100% lag dây chuyền mà vẫn giữ đúng thứ tự tuyệt đối với `flush`/`config`/`reset_round`).
+  3. `server/src/index.ts` + `server/src/services/voiceRelayService.ts` + `web/src/components/LiveTop3Overlay.tsx` + `web/src/App.tsx`: Miễn trừ `user.platform === 'mobile'` khỏi `MAX_VIEWERS_PER_ROOM`, theo dõi trạng thái `appInputConnected` (`App Nhập: Đã nối / Chưa nối`) trên Web, chuyển tiếp `voiceSessionId`, và bổ sung endpoint HTTP dự phòng `POST /api/voice/round-result` & `/api/voice/round-result/clear` dùng chung `applyRoundResultUpdate()`.
+- **KHÔNG ĐƯỢC làm lại**:
+  - Không bao giờ gán `_committed_until_sample = win_end` ở `is_final_pause=True` trong Rolling-Context ASR (sẽ ăn mất đầu âm của từ kế tiếp khi đọc nhanh).
+  - Không bao giờ đánh giá năng lượng cục bộ tại `t = 0.0` cho `dec.words[0]` của Zipformer (vì `sherpa-onnx` transducer luôn ghim `timestamps[0] = 0.0`).
+  - Không tính `user.platform === 'mobile'` (App Nhập iOS) vào giới hạn `MAX_VIEWERS_PER_ROOM` của Web Viewer.
+- **Kiểm chứng thực nghiệm**:
+  - `bench_voice_worker.py` (16kHz thật):
+    - `rec_48` Discord `dpdfnet2_16k`: **`16/16 (100% exact)`**, `stream=13` (nhảy trực tiếp khi đang đọc), `avg_asr=37.5ms`, `rej=0`.
+    - `rec_48` AppleHW: **`16/16 (100% exact)`**, `stream=12`, `avg_asr=41.1ms`, tổng `1.91s` cho `13s` audio.
+    - `rec_48 + Quạt 8dB` (`dpdfnet2_16k`): **`16/16 (100% exact)`**, `stream=13`, `avg_asr=41.5ms`.
+    - `rec_49` đọc nối nhanh 30 lá (`dpdfnet2_16k`): **`29/30 (96.7%, 0 sai, 0 ghép số)`**, **`stream=27`** (27/29 lá nhảy ngay giữa lúc đọc liên tục!), `avg_asr=45.3ms`; AppleHW **`28/30` (`stream=26`)**.
+    - `10s Quạt thuần` & `10s Im lặng`: **`0 FP`**.
+  - `test_e2e_voice_and_top3.py` (Live WebSocket `/ws` v2 thật): `/health` OK (`rolling-progressive-v2`), `rec_48` 16kHz nhận đủ **`16/16` exact** (`seq 1..16`, nhất quán `voiceSessionId`) + chuyển động sang `apple_hw`: **PASS 100%**.
+  - `server` (`tsc`): **PASS 0 lỗi**; `web` (`tsc && vite build`): **PASS 0 lỗi** (`6.67s`).
+
 ## [2026-12-12] Thêm Server1 Voice AI Worker (Chống ồn chuẩn Discord `DPDFNet2 48kHz` + 6000h Zipformer 0% ITN) + Kênh `/ws/voice` + Hiển thị Số & Top 3 Nhà Cao Nhất lên Web Server1
 - **Yêu cầu**: Tích hợp mic iPhone đẩy audio lên VPS `server1` (AMD EPYC 8C/32GB) để lọc chống ồn chuẩn Discord (`DPDFNet2 48kHz HR`, tự bypass khi iPhone dùng Apple Voice Isolation), giải mã từng số đọc nhanh không ghép chữ, đồng bộ về App Nhập & Web, và hiển thị **Top 3 nhà cao nhất** lên Web `server1` (cả màn thường lẫn Fullscreen).
 - **Lỗi đã bắt & sửa ngay trong lúc benchmark (`voice-worker/voice_engine.py`)**:

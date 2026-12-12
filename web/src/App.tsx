@@ -61,6 +61,7 @@ export const App: React.FC = () => {
   const [liveCards, setLiveCards] = useState<string[]>([]);
   const [roundResult, setRoundResult] = useState<LiveRoundResultPayload | null>(null);
   const [voiceMicStatus, setVoiceMicStatus] = useState<VoiceMicStatusPayload | null>(null);
+  const [appInputConnected, setAppInputConnected] = useState<boolean>(false);
 
   // 🧪 Chế độ Thử nghiệm AI (ẩn hoàn toàn AI cho tới khi nhập đúng mật khẩu ở Backend)
   const [aiLabToken, setAiLabToken] = useState<string | null>(() => {
@@ -885,6 +886,12 @@ export const App: React.FC = () => {
       setLiveCards(Array.isArray(data.liveCards) ? data.liveCards : []);
       setRoundResult(data.roundResult || null);
       setVoiceMicStatus(data.voiceMicStatus || null);
+      setAppInputConnected(Boolean(data.appInputConnected));
+    });
+
+    newSocket.on('app_input_status', (data: { roomId?: string; connected?: boolean }) => {
+      if (data?.roomId && currentRoomIdRef.current && data.roomId !== currentRoomIdRef.current) return;
+      setAppInputConnected(Boolean(data?.connected));
     });
 
     newSocket.on('remote_card_received', (data: { cardValue?: string; action?: string; roomId?: string }) => {
@@ -1301,6 +1308,7 @@ export const App: React.FC = () => {
                       liveCards={liveCards}
                       roundResult={roundResult}
                       voiceMicStatus={voiceMicStatus}
+                      appInputConnected={appInputConnected}
                       onUndoCard={() => {
                         const targetRoom = currentRoomIdRef.current || currentRoomId;
                         if (socket) {

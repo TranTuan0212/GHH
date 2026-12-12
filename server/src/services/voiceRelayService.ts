@@ -19,6 +19,7 @@ export interface VoiceMicStatusPayload {
 
 export interface ServerVoiceCardEvent {
   roomId: string;
+  voiceSessionId?: string;
   cardValue: string;
   display?: string;
   rawWord?: string;
@@ -96,7 +97,7 @@ export function attachVoiceWebSocketRelay(
 
     const reqRoomId = parsedUrl.searchParams.get('roomId') || '';
     const targetRoomId = user.role === 'ADMIN' && reqRoomId ? reqRoomId : user.id;
-    const sampleRate = parseInt(parsedUrl.searchParams.get('sampleRate') || '48000', 10) || 48000;
+    const sampleRate = parseInt(parsedUrl.searchParams.get('sampleRate') || '16000', 10) || 16000;
     const denoiseMode = parsedUrl.searchParams.get('denoiseMode') || 'auto';
     const appleVoiceIsolation = parsedUrl.searchParams.get('appleVoiceIsolation') === 'true';
     const isBluetooth = parsedUrl.searchParams.get('isBluetooth') === 'true';
@@ -177,6 +178,7 @@ export function attachVoiceWebSocketRelay(
       } else if (ev.type === 'card' && ev.cardValue) {
         const cardEvent: ServerVoiceCardEvent = {
           roomId: targetRoomId,
+          voiceSessionId: ev.voiceSessionId,
           cardValue: String(ev.cardValue),
           display: ev.display,
           rawWord: ev.rawWord,
@@ -193,6 +195,7 @@ export function attachVoiceWebSocketRelay(
           cardValue: cardEvent.cardValue,
           action: 'ADD',
           roomId: targetRoomId,
+          voiceSessionId: cardEvent.voiceSessionId,
           source: 'SERVER_VOICE',
           rawWord: cardEvent.rawWord,
           display: cardEvent.display,

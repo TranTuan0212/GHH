@@ -8,6 +8,7 @@ interface LiveTop3OverlayProps {
   liveCards: string[];
   roundResult: LiveRoundResultPayload | null;
   voiceMicStatus: VoiceMicStatusPayload | null;
+  appInputConnected?: boolean;
   onUndoCard?: () => void;
   onResetRound?: () => void;
   onClearResult?: () => void;
@@ -29,7 +30,8 @@ function formatDenoiserLabel(status: VoiceMicStatusPayload | null): string {
   if (!status || !status.active) return 'Chờ Mic iPhone';
   const tag = (status.activeDenoiser || '').toLowerCase();
   if (tag.includes('dpdfnet8')) return 'Discord DPDFNet8 48kHz';
-  if (tag.includes('dpdfnet2_48k') || tag.includes('dpdfnet')) return 'Discord DFNet 48kHz';
+  if (tag.includes('dpdfnet2_48k')) return 'Discord DFNet 48kHz';
+  if (tag.includes('dpdfnet')) return 'Discord DFNet 16kHz';
   if (tag.includes('apple_hw')) return 'Apple Voice Isolation';
   if (tag.includes('gtcrn')) return 'Server GTCRN 16kHz';
   return 'Server Voice AI';
@@ -64,6 +66,7 @@ export const LiveTop3Overlay: React.FC<LiveTop3OverlayProps> = ({
   liveCards,
   roundResult,
   voiceMicStatus,
+  appInputConnected = false,
   onUndoCard,
   onResetRound,
   onClearResult,
@@ -206,6 +209,17 @@ export const LiveTop3Overlay: React.FC<LiveTop3OverlayProps> = ({
               <MicOff className="w-3.5 h-3.5 text-slate-500" />
             )}
             <span>{isMicActive ? `Mic iPhone: ${denoiserLabel}` : 'Mic Server: Chờ kết nối iPhone'}</span>
+          </div>
+
+          <div
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-bold border ${
+              appInputConnected
+                ? 'bg-sky-500/15 border-sky-400/50 text-sky-300'
+                : 'bg-slate-800/90 border-white/10 text-slate-400'
+            }`}
+          >
+            <span className={`w-2 h-2 rounded-full ${appInputConnected ? 'bg-sky-400' : 'bg-slate-500'}`} />
+            <span>{appInputConnected ? 'App Nhập: Đã nối' : 'App Nhập: Chưa nối'}</span>
           </div>
 
           <span className="text-[11px] font-bold text-slate-400">
