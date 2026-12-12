@@ -1,3 +1,10 @@
+## [2026-12-13] Thêm Modal Xem & Quản Lý Từ Đồng Âm 14 Lá Bài Theo Từng Tài Khoản Trong Tab `Quản Lý Admin`
+- **Yêu cầu**: Admin cần xem được trên từng tài khoản (hoặc từng lá bài) người dùng đã add những từ đồng âm nào rồi.
+- **Thay đổi (`e:\iosapp\web`)**:
+  1. `web/src/components/RoomVoiceAliasesModal.tsx`: Modal hiển thị đủ 14 lá (`A, 2..10, J, Q, K, 0`), phân tách rõ **Từ đã add** (màu xanh ngọc, có nút `×` xóa từng từ) và **Từ mặc định** (`CORE_CARD_WORD_MAP`), hỗ trợ lọc nhanh *Chỉ hiện lá đã add* / *Hiện đủ 14 lá*, thêm từ nhanh bằng bàn phím/Enter, nút *Xóa hết* (`DELETE /api/voice/aliases?roomId=...`), và tự đồng bộ realtime qua sự kiện Socket.IO `voice_aliases_updated`.
+  2. `web/src/components/AdminDashboard.tsx`: Thêm nút **`Từ đã add`** trên từng dòng tài khoản trong bảng Quản Lý Tài Khoản để mở ngay `RoomVoiceAliasesModal` cho tài khoản đó.
+- **Kiểm chứng**: `npm --prefix web run build` (`tsc && vite build`): **PASS 0 lỗi** (`6.30s`).
+
 ## [2026-12-13] Vá Cắt Âm Đầu, Nuốt Từ Cách Nhịp, Lọt Câu Nói Chuyện, Chống Trùng 2 Mic & Làm Gọn Rõ Bảng Top 3 Web
 - **Triệu chứng thực tế từ người dùng**:
   1. Hay bị cắt âm mấy chữ cái đầu làm mất luôn chữ hoàn chỉnh.

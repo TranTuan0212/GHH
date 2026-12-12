@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { User, GpsLog, StreamSession } from '../types';
+import { RoomVoiceAliasesModal } from './RoomVoiceAliasesModal';
 import {
   Users,
   UserPlus,
@@ -63,6 +64,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
   const [userSearchTerm, setUserSearchTerm] = useState('');
+  const [aliasModalUser, setAliasModalUser] = useState<User | null>(null);
   const [showManualVoiceForm, setShowManualVoiceForm] = useState(false);
   const [voiceSearchTerm, setVoiceSearchTerm] = useState('');
 
@@ -1376,6 +1378,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
                         {/* Admin Action Buttons */}
                         <div className="flex items-center justify-end space-x-1.5 pt-1 border-t border-white/5">
+                          {/* Xem & Quản lý Từ Đồng Âm đã add */}
+                          <button
+                            onClick={() => setAliasModalUser(u)}
+                            className="px-2.5 py-1.5 rounded-xl bg-indigo-500/20 hover:bg-indigo-500/35 text-indigo-200 border border-indigo-400/40 text-xs font-bold inline-flex items-center gap-1 transition-all cursor-pointer"
+                            title="Xem các từ đồng âm lá bài đã add của tài khoản này"
+                          >
+                            <Mic className="w-3.5 h-3.5" />
+                            <span>Từ đã add</span>
+                          </button>
+
                           {/* Toggle Block */}
                           <button
                             onClick={() => handleToggleBlock(u.id)}
@@ -1827,6 +1839,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </div>
         </div>
       )}
+      <RoomVoiceAliasesModal
+        targetUser={aliasModalUser}
+        token={token}
+        socket={socket}
+        onClose={() => setAliasModalUser(null)}
+      />
     </div>
   );
 };
