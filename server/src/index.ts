@@ -12,6 +12,7 @@ import { adminRouter } from './routes/admin';
 import { streamRouter, setSocketServer } from './routes/stream';
 import { licenseRouter } from './routes/license';
 import { aiRouter } from './routes/ai';
+import { attachVoiceWebSocketRelay, fetchVoiceWorkerHealth, VoiceMicStatusPayload } from './services/voiceRelayService';
 import { db } from './db';
 import { startNativeMediaServer, setStreamEndedHandler, resetReplaySession, isRtcRelayActive, isRtcRelayFailed, ensureRtcRelay, RTC_RELAY_SUFFIX } from './mediaServer';
 import { getLocalIpAddresses, resolveRtmpHostForClient, classifyConnection } from './utils/network';
@@ -40,8 +41,51 @@ const io = new SocketIOServer(server, {
 const wssControl = new WebSocketServer({ noServer: true });
 const iosControlClients = new Map<string, Set<WsWebSocket>>();
 
+// State realtime đồng bộ bài giọng nói/bàn phím nổi & Top 3 nhà cao nhất cho từng phòng
+interface LiveTopPlayerItem {
+  rank: number;
+  name: string;
+  resultTitle: string;
+  resultDetail: string;
+  score: number;
+  cards: string[];
+  isLung?: boolean;
+}
+
+interface LiveRoundResultPayload {
+  roomId: string;
+  gameType: string;
+  showdownSummary: string;
+  topPlayers: LiveTopPlayerItem[];
+  totalPlayers: number;
+  timestamp: number;
+}
+
+const roomLiveCards = new Map<string, string[]>();
+const roomRoundResults = new Map<string, LiveRoundResultPayload>();
+const roomVoiceMicStatus = new Map<string, VoiceMicStatusPayload>();
+
+const voiceRelay = attachVoiceWebSocketRelay(server, io, {
+  onCardRecognized: (ev) => {
+    const val = ev.cardValue === '__hidden__' ? '0' : ev.cardValue;
+    const prev = roomLiveCards.get(ev.roomId) || [];
+    const next = [...prev, val].slice(-120);
+    roomLiveCards.set(ev.roomId, next);
+    if (roomRoundResults.has(ev.roomId)) {
+      roomRoundResults.delete(ev.roomId);
+      io.to(`room_${ev.roomId}`).emit('round_result_cleared', { roomId: ev.roomId });
+    }
+  },
+  onMicStatusChanged: (status) => {
+    roomVoiceMicStatus.set(status.roomId, status);
+  }
+});
+
 server.on('upgrade', (request, socket, head) => {
   const pathname = request.url?.split('?')[0] || '';
+  if (voiceRelay.handleUpgrade(request, socket, head)) {
+    return;
+  }
   if (pathname === '/ws/control' || pathname === '/ws/roi') {
     wssControl.handleUpgrade(request, socket, head, (ws) => {
       wssControl.emit('connection', ws, request);
@@ -199,6 +243,18 @@ app.use('/api/ai', aiRouter);
 // Health check
 app.get('/api/health', (req, res) => {
   res.json({ status: 'ok', serverTime: new Date().toISOString() });
+});
+
+// Server Voice AI Worker health check (cho App Nhập iOS & Web kiểm tra nhanh khả năng xử lý giọng nói trên server1)
+app.get('/api/voice/health', async (_req, res) => {
+  const status = await fetchVoiceWorkerHealth();
+  res.json({
+    ok: status.online,
+    online: status.online,
+    worker: status.details || null,
+    error: status.error || null,
+    serverTime: Date.now()
+  });
 });
 
 // Server Info (returns detected host LAN IP addresses for mobile app connection)
@@ -603,6 +659,9 @@ io.on('connection', (socket) => {
       activeStream: activeStream || null,
       latestGps: latestGps || null,
       cardEntries,
+      liveCards: roomLiveCards.get(roomId) || [],
+      roundResult: roomRoundResults.get(roomId) || null,
+      voiceMicStatus: roomVoiceMicStatus.get(roomId) || null,
       groupNames: db.getGroupNames(roomId),
       serverIps: ips,
       serverUrl: `http://${primaryIp}:${PORT}`,
@@ -714,18 +773,82 @@ io.on('connection', (socket) => {
     io.to(`room_${targetRoomId}`).emit('card_added', { roomId: targetRoomId, allEntries: updated });
   });
 
-  socket.on('live_remote_card', (data: { cardValue?: string; action?: 'ADD' | 'DELETE' | 'CLEAR'; roomId?: string; source?: 'APP' | 'WEB' }) => {
+  socket.on('live_remote_card', (data: { cardValue?: string; action?: 'ADD' | 'DELETE' | 'CLEAR'; roomId?: string; source?: 'APP' | 'WEB' | 'SERVER_VOICE' }) => {
     if (!user) return;
     const targetRoomId = (user.role === 'ADMIN' && data?.roomId) ? data.roomId : user.id;
     if (!canControlRoom(targetRoomId)) return;
 
+    const action = data.action || 'ADD';
+    const prevCards = roomLiveCards.get(targetRoomId) || [];
+    if (action === 'ADD' && data.cardValue) {
+      const val = data.cardValue === '__hidden__' ? '0' : String(data.cardValue);
+      roomLiveCards.set(targetRoomId, [...prevCards, val].slice(-120));
+    } else if (action === 'DELETE') {
+      roomLiveCards.set(targetRoomId, prevCards.slice(0, -1));
+      if (roomRoundResults.has(targetRoomId)) {
+        roomRoundResults.delete(targetRoomId);
+        io.to(`room_${targetRoomId}`).emit('round_result_cleared', { roomId: targetRoomId });
+      }
+    } else if (action === 'CLEAR') {
+      roomLiveCards.set(targetRoomId, []);
+      if (roomRoundResults.has(targetRoomId)) {
+        roomRoundResults.delete(targetRoomId);
+        io.to(`room_${targetRoomId}`).emit('round_result_cleared', { roomId: targetRoomId });
+      }
+    }
+
     io.to(`room_${targetRoomId}`).emit('remote_card_received', {
       cardValue: data.cardValue,
-      action: data.action || 'ADD',
+      action,
       roomId: targetRoomId,
       source: data.source || 'WEB',
       timestamp: Date.now()
     });
+  });
+
+  // Đồng bộ Top 3 nhà cao nhất từ App Nhập lên Web server1 ngay sau khi tính ra kết quả
+  socket.on('live_round_result', (data: any) => {
+    if (!user || !data) return;
+    const targetRoomId = (user.role === 'ADMIN' && data?.roomId) ? data.roomId : user.id;
+    if (!canControlRoom(targetRoomId)) return;
+
+    const rawTop = Array.isArray(data.topPlayers) ? data.topPlayers : [];
+    const topPlayers: LiveTopPlayerItem[] = rawTop.slice(0, 3).map((p: any, idx: number) => ({
+      rank: typeof p?.rank === 'number' ? p.rank : idx + 1,
+      name: String(p?.name || `Tụ ${idx + 1}`),
+      resultTitle: String(p?.resultTitle || ''),
+      resultDetail: String(p?.resultDetail || ''),
+      score: typeof p?.score === 'number' ? p.score : 0,
+      cards: Array.isArray(p?.cards) ? p.cards.map((c: any) => String(c)) : [],
+      isLung: Boolean(p?.isLung)
+    }));
+
+    if (topPlayers.length === 0) {
+      roomRoundResults.delete(targetRoomId);
+      io.to(`room_${targetRoomId}`).emit('round_result_cleared', { roomId: targetRoomId });
+      return;
+    }
+
+    const payload: LiveRoundResultPayload = {
+      roomId: targetRoomId,
+      gameType: String(data.gameType || ''),
+      showdownSummary: String(data.showdownSummary || ''),
+      topPlayers,
+      totalPlayers: typeof data.totalPlayers === 'number' ? data.totalPlayers : topPlayers.length,
+      timestamp: Date.now()
+    };
+
+    roomRoundResults.set(targetRoomId, payload);
+    io.to(`room_${targetRoomId}`).emit('round_result_updated', payload);
+  });
+
+  socket.on('live_round_result_clear', (data?: { roomId?: string }) => {
+    if (!user) return;
+    const targetRoomId = (user.role === 'ADMIN' && data?.roomId) ? data.roomId : user.id;
+    if (!canControlRoom(targetRoomId)) return;
+
+    roomRoundResults.delete(targetRoomId);
+    io.to(`room_${targetRoomId}`).emit('round_result_cleared', { roomId: targetRoomId });
   });
 
   socket.on('clear_cards', (data) => {
@@ -734,7 +857,10 @@ io.on('connection', (socket) => {
     if (!canControlRoom(targetRoomId)) return;
 
     db.clearCardEntries(targetRoomId);
+    roomLiveCards.set(targetRoomId, []);
+    roomRoundResults.delete(targetRoomId);
     io.to(`room_${targetRoomId}`).emit('cards_cleared', { roomId: targetRoomId });
+    io.to(`room_${targetRoomId}`).emit('round_result_cleared', { roomId: targetRoomId });
   });
 
   socket.on('finish_round', (data) => {
@@ -743,6 +869,8 @@ io.on('connection', (socket) => {
     if (!canControlRoom(targetRoomId)) return;
 
     db.clearCardEntries(targetRoomId);
+    roomLiveCards.set(targetRoomId, []);
+    roomRoundResults.delete(targetRoomId);
 
     const liveSession = db.getActiveStream(targetRoomId);
     const latestSession = db.getLatestStream(targetRoomId);
@@ -765,6 +893,7 @@ io.on('connection', (socket) => {
     const ts = Date.now();
     io.to(`room_${targetRoomId}`).emit('round_finished', { roomId: targetRoomId, timestamp: ts });
     io.to(`room_${targetRoomId}`).emit('cards_cleared', { roomId: targetRoomId });
+    io.to(`room_${targetRoomId}`).emit('round_result_cleared', { roomId: targetRoomId });
   });
 
 

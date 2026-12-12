@@ -1,3 +1,21 @@
+## [2026-12-12] Thêm Server1 Voice AI Worker (Chống ồn chuẩn Discord `DPDFNet2 48kHz` + 6000h Zipformer 0% ITN) + Kênh `/ws/voice` + Hiển thị Số & Top 3 Nhà Cao Nhất lên Web Server1
+- **Yêu cầu**: Tích hợp mic iPhone đẩy audio lên VPS `server1` (AMD EPYC 8C/32GB) để lọc chống ồn chuẩn Discord (`DPDFNet2 48kHz HR`, tự bypass khi iPhone dùng Apple Voice Isolation), giải mã từng số đọc nhanh không ghép chữ, đồng bộ về App Nhập & Web, và hiển thị **Top 3 nhà cao nhất** lên Web `server1` (cả màn thường lẫn Fullscreen).
+- **Lỗi đã bắt & sửa ngay trong lúc benchmark (`voice-worker/voice_engine.py`)**:
+  - **Triệu chứng**: `rec_49` (đọc nối nhanh 30 lá) rớt còn 20/30 với 5 đoạn báo `rms=0.0000..0.0003`.
+  - **Nguyên nhân gốc** (chứng minh bằng script đo trực tiếp `sherpa_onnx.VoiceActivityDetector`):
+    1. `vad.reset()` (trong `Fast Clean-Reset`) đưa đồng hồ `seg.start` của Silero VAD về `0`, trong khi `_clean_ring_base` tiếp tục tăng → cần lưu `_vad_epoch_sample = _total_16k_samples` tại mỗi lần `vad.reset()`.
+    2. Trong `sherpa-onnx 2.0.4`, đối tượng `seg = vad.front` là view bị giải phóng sau `vad.pop()`, nên gọi `len(seg.samples)` **sau** `vad.pop()` trả về `0` khiến chỉ cắt đúng 96ms pre-roll im lặng.
+  - **Cách sửa ĐÚNG**: Đọc `seg_start_local = int(seg.start)` và `seg_n = len(seg.samples)` **TRƯỚC** khi gọi `vad.pop()`, và cộng `abs_start = _vad_epoch_sample + seg_start_local`.
+- **Các thay đổi chính (`e:\iosapp`)**:
+  1. `voice-worker/` (`voice_engine.py`, `server.py`, `download_models.py`, `Dockerfile`, `requirements.txt`, `bench_voice_worker.py`, `test_e2e_voice_and_top3.py`): dịch vụ Python `aiohttp` + `sherpa-onnx 2.0.4` chạy `DPDFNet2 48kHz HR` (lọc 10ms framing + decimation `sosfilt` có trạng thái 48k→16k không click) + `Silero VAD` (pre-roll 96ms) + `Zipformer-vi 6000h` (0% ITN, từ vựng đóng 14 lá, đọc nối nhanh 1–10 lá/hơi, chống lọt câu hội thoại + tùy chọn `CAM++` khóa giọng chủ).
+  2. `server/src/services/voiceRelayService.ts` + `server/src/index.ts` + `docker-compose.yml`: mở WebSocket binary `/ws/voice` (xác thực JWT, relay tới `voice-worker`, broadcast `remote_card_received` với `source: "SERVER_VOICE"` và `voice_mic_status`), thêm `/api/voice/health`, lưu state theo phòng (`roomLiveCards`, `roomRoundResults`, `roomVoiceMicStatus`) gửi kèm `initial_state` (F5 không mất), và thêm sự kiện `live_round_result` / `round_result_updated` / `round_result_cleared`.
+  3. `web/src/types.ts` + `web/src/components/LiveTop3Overlay.tsx` + `LiveFloatingKeypad.tsx` + `LivePlayer.tsx` + `App.tsx`: hiển thị trạng thái Mic Server (`Discord DFNet 48kHz` / `Apple Voice Isolation`), dãy các số đã nhập realtime, và khung **🏆 TOP 3 NHÀ CAO NHẤT** cả ở thanh ngoài màn Live lẫn overlay nổi trong chế độ Fullscreen Live.
+- **KHÔNG ĐƯỢC làm lại**: Không đọc `seg.samples` sau `vad.pop()` trong `sherpa-onnx 2.0+`; không bỏ theo dõi `_vad_epoch_sample` sau `vad.reset()`; không lọc `DPDFNet` chồng lên Apple Voice Isolation.
+- **Kiểm chứng thực nghiệm**:
+  - `bench_voice_worker.py` (audio 48kHz thật): `rec_48` Discord `dpdfnet2_48k_hr` **`16/16` (`avg_asr=19.2ms`, `rej=0`)**, `rec_48` Apple HW **`16/16` (`17.4ms`)**, `rec_48 + Quạt 8dB` **`16/16` (`rej=0`)**, `rec_49` đọc nối nhanh **`27/30` (0 sai, 0 ghép số)**, 10s quạt thuần **`0 FP`**.
+  - `test_e2e_voice_and_top3.py` (Live WebSocket `/ws` thật): `/health` OK, streaming `rec_48` 48kHz qua gói 20ms nhận đủ **`16/16`** (`seq 1..16`, `telemetry=38`) + đổi động sang `apple_hw` **PASS 100%**.
+  - `server` (`npm run build` / `tsc`): **PASS 0 lỗi**; `web` (`tsc && vite build`): **PASS 0 lỗi** (`8.44s`).
+
 ## [2026-12-12] Tối ưu mát máy sâu & Tự nối lại RTMP vô hạn cho iOS App Live Server 1 (`ios/SloMoLive`) — giữ nguyên full chất lượng `1080p120` 8–12 Mbps
 - **Yêu cầu**: Đảm bảo iPhone luôn mát máy khi live thời gian dài (kể cả khi chọn `1080p @ 120fps` full bitrate `8–12 Mbps` mà không giảm bitrate), đồng thời tránh chết live ngầm khi rớt 4G/Wi-Fi quá 30 giây.
 - **Nguyên nhân gốc đã kiểm chứng trên code thật (`E:\iosapp` nhánh `server1-local`)**:

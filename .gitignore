@@ -57,4 +57,11 @@ benchmark_*
 server/ai/
 server/ai/cards_yolov8.pt
 view_images.html
+voice-worker/.venv/
+voice-worker/data/
+voice-worker/__pycache__/
+voice-worker/models/**/*.onnx
+voice-worker/models/**/*.tar.bz2
+
+
 

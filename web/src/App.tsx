@@ -12,11 +12,14 @@ import {
   AiCapturePayload,
   AiCaptureMeta,
   AiFilmstripFrame,
-  AiRoundItem
+  AiRoundItem,
+  LiveRoundResultPayload,
+  VoiceMicStatusPayload
 } from './types';
 import { Navbar } from './components/Navbar';
 import { LoginForm } from './components/LoginForm';
 import { LivePlayer } from './components/LivePlayer';
+import { LiveTop3Overlay } from './components/LiveTop3Overlay';
 import { CardVisionPanel } from './components/CardVisionPanel';
 import { AdminDashboard } from './components/AdminDashboard';
 import { AlertTriangle, Columns, Square } from 'lucide-react';
@@ -55,6 +58,9 @@ export const App: React.FC = () => {
   const [viewerBlocked, setViewerBlocked] = useState<boolean>(false);
   const [isVideoFullscreen, setIsVideoFullscreen] = useState<boolean>(false);
   const [appMode, setAppMode] = useState<'mode1' | 'mode2'>('mode1');
+  const [liveCards, setLiveCards] = useState<string[]>([]);
+  const [roundResult, setRoundResult] = useState<LiveRoundResultPayload | null>(null);
+  const [voiceMicStatus, setVoiceMicStatus] = useState<VoiceMicStatusPayload | null>(null);
 
   // 🧪 Chế độ Thử nghiệm AI (ẩn hoàn toàn AI cho tới khi nhập đúng mật khẩu ở Backend)
   const [aiLabToken, setAiLabToken] = useState<string | null>(() => {
@@ -876,6 +882,44 @@ export const App: React.FC = () => {
     newSocket.on('initial_state', (data) => {
       setActiveStream(data.activeStream);
       setCurrentGps(data.latestGps);
+      setLiveCards(Array.isArray(data.liveCards) ? data.liveCards : []);
+      setRoundResult(data.roundResult || null);
+      setVoiceMicStatus(data.voiceMicStatus || null);
+    });
+
+    newSocket.on('remote_card_received', (data: { cardValue?: string; action?: string; roomId?: string }) => {
+      if (data?.roomId && currentRoomIdRef.current && data.roomId !== currentRoomIdRef.current) return;
+      const action = data?.action || 'ADD';
+      if (action === 'ADD' && data?.cardValue) {
+        const val = data.cardValue === '__hidden__' ? '0' : String(data.cardValue);
+        setLiveCards((prev) => [...prev, val].slice(-120));
+      } else if (action === 'DELETE') {
+        setLiveCards((prev) => prev.slice(0, -1));
+      } else if (action === 'CLEAR') {
+        setLiveCards([]);
+        setRoundResult(null);
+      }
+    });
+
+    newSocket.on('cards_cleared', (data?: { roomId?: string }) => {
+      if (data?.roomId && currentRoomIdRef.current && data.roomId !== currentRoomIdRef.current) return;
+      setLiveCards([]);
+      setRoundResult(null);
+    });
+
+    newSocket.on('round_result_updated', (data: LiveRoundResultPayload) => {
+      if (data?.roomId && currentRoomIdRef.current && data.roomId !== currentRoomIdRef.current) return;
+      setRoundResult(data);
+    });
+
+    newSocket.on('round_result_cleared', (data?: { roomId?: string }) => {
+      if (data?.roomId && currentRoomIdRef.current && data.roomId !== currentRoomIdRef.current) return;
+      setRoundResult(null);
+    });
+
+    newSocket.on('voice_mic_status', (data: VoiceMicStatusPayload) => {
+      if (data?.roomId && currentRoomIdRef.current && data.roomId !== currentRoomIdRef.current) return;
+      setVoiceMicStatus(data);
     });
 
     newSocket.on('gps_updated', (gpsLog: any) => {
@@ -1246,7 +1290,39 @@ export const App: React.FC = () => {
                   aiBusy={aiLoading}
                   onAiCapture={isAiLabUnlocked ? handleAiCapture : undefined}
                   isSplitView={effectiveSplitLayout !== 'single'}
+                  liveCards={liveCards}
+                  roundResult={roundResult}
+                  voiceMicStatus={voiceMicStatus}
                 />
+                {!isVideoFullscreen && (
+                  <div className="mt-2.5">
+                    <LiveTop3Overlay
+                      variant="bar"
+                      liveCards={liveCards}
+                      roundResult={roundResult}
+                      voiceMicStatus={voiceMicStatus}
+                      onUndoCard={() => {
+                        const targetRoom = currentRoomIdRef.current || currentRoomId;
+                        if (socket) {
+                          socket.emit('live_remote_card', { action: 'DELETE', roomId: targetRoom, source: 'WEB' });
+                        }
+                      }}
+                      onResetRound={() => {
+                        const targetRoom = currentRoomIdRef.current || currentRoomId;
+                        if (socket) {
+                          socket.emit('live_remote_card', { action: 'CLEAR', roomId: targetRoom, source: 'WEB' });
+                        }
+                      }}
+                      onClearResult={() => {
+                        const targetRoom = currentRoomIdRef.current || currentRoomId;
+                        setRoundResult(null);
+                        if (socket) {
+                          socket.emit('live_round_result_clear', { roomId: targetRoom });
+                        }
+                      }}
+                    />
+                  </div>
+                )}
               </div>
 
               {isAiLabUnlocked && effectiveSplitLayout !== 'single' && !isVideoFullscreen && (

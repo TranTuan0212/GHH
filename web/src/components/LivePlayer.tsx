@@ -36,8 +36,9 @@ import {
   Layers,
   Pin
 } from 'lucide-react';
-import { StreamSession, AiCapturePayload, AiFilmstripFrame } from '../types';
+import { StreamSession, AiCapturePayload, AiFilmstripFrame, LiveRoundResultPayload, VoiceMicStatusPayload } from '../types';
 import { LiveFloatingKeypad } from './LiveFloatingKeypad';
+import { LiveTop3Overlay } from './LiveTop3Overlay';
 
 export interface TextOverlay {
   id: string;
@@ -107,6 +108,9 @@ interface LivePlayerProps {
   aiBusy?: boolean;
   onAiCapture?: (payload: AiCapturePayload) => void;
   isSplitView?: boolean;
+  liveCards?: string[];
+  roundResult?: LiveRoundResultPayload | null;
+  voiceMicStatus?: VoiceMicStatusPayload | null;
 }
 
 export const LivePlayer: React.FC<LivePlayerProps> = ({
@@ -122,6 +126,9 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
   aiBusy = false,
   onAiCapture,
   isSplitView = false,
+  liveCards,
+  roundResult = null,
+  voiceMicStatus = null,
 }) => {
   const liveVideoRef = useRef<HTMLVideoElement | null>(null);
   const replayVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -1260,7 +1267,7 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
 
   const handleLiveVideoClick = (e: React.MouseEvent<HTMLDivElement>) => {
     const target = e.target as HTMLElement;
-    if (target.closest('button') || target.closest('[data-text-overlay="true"]') || target.closest('[data-ptz-toolbar="true"]') || target.closest('[data-pip-window="true"]') || target.closest('[data-live-keypad="true"]')) {
+    if (target.closest('button') || target.closest('[data-text-overlay="true"]') || target.closest('[data-ptz-toolbar="true"]') || target.closest('[data-pip-window="true"]') || target.closest('[data-live-keypad="true"]') || target.closest('[data-live-top3="true"]')) {
       return;
     }
 
@@ -5847,16 +5854,28 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
         </div>
       )}
 
-      {/* Bảng nhập số nổi truyền realtime về app CHỈ hiển thị khi phóng to màn hình live */}
+      {/* Bảng nhập số nổi truyền realtime về app & Top 3 nhà cao nhất khi phóng to màn hình live */}
       {isFullscreen && (
-        <LiveFloatingKeypad
-          isOpen={isLiveKeypadOpen}
-          onClose={() => setIsLiveKeypadOpen(false)}
-          socket={socket || null}
-          currentRoomId={roomId || ''}
-          roomName={roomName}
-          container={playerContainerRef.current}
-        />
+        <>
+          <LiveFloatingKeypad
+            isOpen={isLiveKeypadOpen}
+            onClose={() => setIsLiveKeypadOpen(false)}
+            socket={socket || null}
+            currentRoomId={roomId || ''}
+            roomName={roomName}
+            container={playerContainerRef.current}
+            syncedCards={liveCards}
+            roundResult={roundResult}
+            voiceMicStatus={voiceMicStatus}
+          />
+          <LiveTop3Overlay
+            variant="floating"
+            liveCards={liveCards || []}
+            roundResult={roundResult || null}
+            voiceMicStatus={voiceMicStatus || null}
+            container={playerContainerRef.current}
+          />
+        </>
       )}
 
       {/* Thanh Buffer Bar ở đáy màn hình khi Fullscreen (chiều cao 5px hiển thị Chấm Vàng & Chấm Đỏ) */}

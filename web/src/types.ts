@@ -212,3 +212,34 @@ export interface AiRoundItem {
   result?: AiDetectResponse;
 }
 
+export interface LiveTopPlayerItem {
+  rank: number;
+  name: string;
+  resultTitle: string;
+  resultDetail: string;
+  score: number;
+  cards: string[];
+  isLung?: boolean;
+}
+
+export interface LiveRoundResultPayload {
+  roomId: string;
+  gameType: string;
+  showdownSummary: string;
+  topPlayers: LiveTopPlayerItem[];
+  totalPlayers: number;
+  timestamp: number;
+}
+
+export interface VoiceMicStatusPayload {
+  roomId: string;
+  active: boolean;
+  activeDenoiser: string;
+  sampleRate: number;
+  denoiseMode: string;
+  deviceName?: string;
+  asrModel?: string;
+  updatedAt: number;
+}
+
+

@@ -1,6 +1,23 @@
 version: '3.8'
 
 services:
+  voice-worker:
+    build:
+      context: ./voice-worker
+      dockerfile: Dockerfile
+    container_name: slomo-voice-worker
+    restart: always
+    ports:
+      - "127.0.0.1:4010:4010"
+    volumes:
+      - ./voice-worker/data:/app/data
+      - ./voice-worker/models:/app/models
+    environment:
+      - VOICE_WORKER_HOST=0.0.0.0
+      - VOICE_WORKER_PORT=4010
+      - VOICE_ASR_THREADS=2
+      - VOICE_MAX_WORKERS=6
+
   backend:
     build:
       context: ./server
@@ -17,6 +34,10 @@ services:
     environment:
       - PORT=4000
       - NODE_ENV=production
+      - VOICE_WORKER_WS_URL=ws://voice-worker:4010/ws
+      - VOICE_WORKER_HEALTH_URL=http://voice-worker:4010/health
+    depends_on:
+      - voice-worker
 
   web:
     build:

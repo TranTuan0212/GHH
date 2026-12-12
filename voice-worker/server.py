@@ -1,0 +1,151 @@
+"""
+Server1 Voice AI WebSocket Microservice (aiohttp + ThreadPoolExecutor)
+Listens on 127.0.0.1:4010 (or VOICE_WORKER_HOST/VOICE_WORKER_PORT) for binary PCM streams
+relayed by Node.js server1 (/ws/voice).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from aiohttp import WSMsgType, web
+
+from voice_engine import SharedVoiceModels, VoiceSessionProcessor
+
+BASE_DIR = Path(__file__).resolve().parent
+MODELS_DIR = Path(os.environ.get("VOICE_MODELS_DIR", str(BASE_DIR / "models")))
+DATA_DIR = Path(os.environ.get("VOICE_DATA_DIR", str(BASE_DIR / "data")))
+HOST = os.environ.get("VOICE_WORKER_HOST", "0.0.0.0")
+PORT = int(os.environ.get("VOICE_WORKER_PORT", "4010"))
+ASR_THREADS = int(os.environ.get("VOICE_ASR_THREADS", "2"))
+MAX_WORKERS = int(os.environ.get("VOICE_MAX_WORKERS", str(min(6, max(2, os.cpu_count() or 4)))))
+
+print(f"[VoiceWorker] Loading models from {MODELS_DIR} (asr_threads={ASR_THREADS}, pool={MAX_WORKERS})...", flush=True)
+models = SharedVoiceModels(models_dir=MODELS_DIR, data_dir=DATA_DIR, asr_threads=ASR_THREADS)
+executor = ThreadPoolExecutor(max_workers=MAX_WORKERS, thread_name_prefix="voice-asr")
+active_sessions = 0
+print(f"[VoiceWorker] Ready: {json.dumps(models.health_info())}", flush=True)
+
+
+async def handle_health(_request: web.Request) -> web.Response:
+    info = models.health_info()
+    info["activeSessions"] = active_sessions
+    info["serverTime"] = int(time.time() * 1000)
+    return web.json_response(info)
+
+
+async def handle_ws(request: web.Request) -> web.WebSocketResponse:
+    global active_sessions
+    ws = web.WebSocketResponse(max_msg_size=4 * 1024 * 1024, heartbeat=20.0)
+    await ws.prepare(request)
+
+    room_id = request.query.get("roomId", "default")
+    sample_rate = int(request.query.get("sampleRate", "48000"))
+    denoise_mode = request.query.get("denoiseMode", "auto")
+    apple_vi = request.query.get("appleVoiceIsolation", "false").lower() == "true"
+    is_bt = request.query.get("isBluetooth", "false").lower() == "true"
+    sensitivity = request.query.get("sensitivity", "balanced")
+    owner_lock = request.query.get("ownerLock", "false").lower() == "true"
+
+    loop = asyncio.get_running_loop()
+    session_lock = asyncio.Lock()
+
+    processor = await loop.run_in_executor(
+        executor,
+        lambda: VoiceSessionProcessor(
+            models=models,
+            room_id=room_id,
+            sample_rate=sample_rate,
+            denoise_mode=denoise_mode,
+            apple_voice_isolation=apple_vi,
+            is_bluetooth=is_bt,
+            sensitivity=sensitivity,
+            owner_lock=owner_lock,
+        ),
+    )
+
+    active_sessions += 1
+    print(
+        f"[VoiceWorker] Session OPEN room={room_id} sr={processor.sample_rate} "
+        f"mode={processor.denoise_mode} denoiser={processor.active_denoiser_tag} (active={active_sessions})",
+        flush=True,
+    )
+
+    await ws.send_json({
+        "type": "ready",
+        "roomId": room_id,
+        "activeDenoiser": processor.active_denoiser_tag,
+        "sampleRate": processor.sample_rate,
+        "asrModel": models.health_info()["asrModel"],
+        "voiceprintClips": models.get_room_voiceprint_count(room_id),
+        "serverTime": int(time.time() * 1000),
+    })
+
+    try:
+        async for msg in ws:
+            if msg.type == WSMsgType.BINARY:
+                async with session_lock:
+                    events = await loop.run_in_executor(executor, processor.process_pcm16_bytes, msg.data)
+                for ev in events:
+                    if not ws.closed:
+                        await ws.send_json(ev)
+            elif msg.type == WSMsgType.TEXT:
+                try:
+                    data = json.loads(msg.data)
+                except Exception:
+                    continue
+                mtype = data.get("type")
+                if mtype == "config":
+                    async with session_lock:
+                        await loop.run_in_executor(executor, processor.update_config, data)
+                    await ws.send_json({
+                        "type": "config_ack",
+                        "roomId": processor.room_id,
+                        "activeDenoiser": processor.active_denoiser_tag,
+                        "sampleRate": processor.sample_rate,
+                        "denoiseMode": processor.denoise_mode,
+                        "ownerLock": processor.owner_lock,
+                        "voiceprintClips": models.get_room_voiceprint_count(processor.room_id),
+                    })
+                elif mtype == "reset_round":
+                    async with session_lock:
+                        processor.reset_round()
+                elif mtype == "clear_voiceprint":
+                    async with session_lock:
+                        models.clear_room_voiceprint(processor.room_id)
+                    await ws.send_json({
+                        "type": "voiceprint_cleared",
+                        "roomId": processor.room_id,
+                        "voiceprintClips": 0,
+                    })
+                elif mtype == "flush":
+                    async with session_lock:
+                        events = await loop.run_in_executor(executor, processor.flush)
+                    for ev in events:
+                        if not ws.closed:
+                            await ws.send_json(ev)
+                elif mtype == "ping":
+                    await ws.send_json({"type": "pong", "t": data.get("t", int(time.time() * 1000))})
+            elif msg.type == WSMsgType.ERROR:
+                print(f"[VoiceWorker] WS error room={room_id}: {ws.exception()}", flush=True)
+    finally:
+        active_sessions = max(0, active_sessions - 1)
+        print(f"[VoiceWorker] Session CLOSED room={room_id} (active={active_sessions})", flush=True)
+
+    return ws
+
+
+def create_app() -> web.Application:
+    app = web.Application()
+    app.router.add_get("/health", handle_health)
+    app.router.add_get("/ws", handle_ws)
+    return app
+
+
+if __name__ == "__main__":
+    web.run_app(create_app(), host=HOST, port=PORT, print=lambda msg: print(f"[VoiceWorker] {msg}", flush=True))

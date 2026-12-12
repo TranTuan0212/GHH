@@ -1,7 +1,8 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { Socket } from 'socket.io-client';
-import { Delete, X, Move, RotateCcw, Check, Sparkles } from 'lucide-react';
+import { Delete, X, Move, RotateCcw, Check, Sparkles, Trophy } from 'lucide-react';
+import { LiveRoundResultPayload, VoiceMicStatusPayload } from '../types';
 
 interface LiveFloatingKeypadProps {
   isOpen: boolean;
@@ -10,6 +11,9 @@ interface LiveFloatingKeypadProps {
   currentRoomId: string;
   roomName?: string;
   container?: HTMLElement | null;
+  syncedCards?: string[];
+  roundResult?: LiveRoundResultPayload | null;
+  voiceMicStatus?: VoiceMicStatusPayload | null;
 }
 
 export const LiveFloatingKeypad: React.FC<LiveFloatingKeypadProps> = ({
@@ -18,9 +22,12 @@ export const LiveFloatingKeypad: React.FC<LiveFloatingKeypadProps> = ({
   socket,
   currentRoomId,
   roomName,
-  container
+  container,
+  syncedCards,
+  roundResult,
+  voiceMicStatus
 }) => {
-  const [pressedCards, setPressedCards] = useState<string[]>([]);
+  const [pressedCards, setPressedCards] = useState<string[]>(() => syncedCards || []);
   const [isSyncVoice, setIsSyncVoice] = useState<boolean>(() => {
     try {
       const saved = localStorage.getItem('live_keypad_sync_voice');
@@ -30,9 +37,16 @@ export const LiveFloatingKeypad: React.FC<LiveFloatingKeypadProps> = ({
     }
   });
 
-  // Lắng nghe các lá bài được đọc bằng giọng nói từ App điện thoại truyền về Realtime
+  // Đồng bộ trực tiếp với danh sách số của phòng khi chuyển Fullscreen hoặc F5
   useEffect(() => {
-    if (!socket || !isSyncVoice) return;
+    if (Array.isArray(syncedCards)) {
+      setPressedCards(syncedCards);
+    }
+  }, [syncedCards]);
+
+  // Lắng nghe các lá bài được đọc bằng giọng nói từ App điện thoại / Server Voice AI truyền về Realtime
+  useEffect(() => {
+    if (!socket || !isSyncVoice || Array.isArray(syncedCards)) return;
 
     const handleRemoteCard = (data: { cardValue?: string; action?: string; roomId?: string }) => {
       if (data.roomId && currentRoomId && data.roomId !== currentRoomId) {
@@ -63,7 +77,7 @@ export const LiveFloatingKeypad: React.FC<LiveFloatingKeypadProps> = ({
       socket.off('cards_cleared', handleCardsCleared);
       socket.off('round_finished', handleCardsCleared);
     };
-  }, [socket, isSyncVoice, currentRoomId]);
+  }, [socket, isSyncVoice, currentRoomId, syncedCards]);
 
   const [position, setPosition] = useState<{ x: number; y: number }>(() => {
     try {
@@ -322,12 +336,15 @@ export const LiveFloatingKeypad: React.FC<LiveFloatingKeypadProps> = ({
 
   // Press a number (0..13)
   const handleCardClick = (val: string) => {
-    setPressedCards(prev => [...prev, val]);
+    if (!Array.isArray(syncedCards)) {
+      setPressedCards(prev => [...prev, val]);
+    }
     if (socket) {
       socket.emit('live_remote_card', {
         cardValue: val === '0' ? '__hidden__' : val,
         action: 'ADD',
-        roomId: currentRoomId
+        roomId: currentRoomId,
+        source: 'WEB'
       });
     }
   };
@@ -335,22 +352,28 @@ export const LiveFloatingKeypad: React.FC<LiveFloatingKeypadProps> = ({
   // Delete last pressed card (Undo)
   const handleDeleteClick = () => {
     if (pressedCards.length === 0) return;
-    setPressedCards(prev => prev.slice(0, -1));
+    if (!Array.isArray(syncedCards)) {
+      setPressedCards(prev => prev.slice(0, -1));
+    }
     if (socket) {
       socket.emit('live_remote_card', {
         action: 'DELETE',
-        roomId: currentRoomId
+        roomId: currentRoomId,
+        source: 'WEB'
       });
     }
   };
 
   // Reset entire round
   const handleResetRound = () => {
-    setPressedCards([]);
+    if (!Array.isArray(syncedCards)) {
+      setPressedCards([]);
+    }
     if (socket) {
       socket.emit('live_remote_card', {
         action: 'CLEAR',
-        roomId: currentRoomId
+        roomId: currentRoomId,
+        source: 'WEB'
       });
     }
   };
@@ -404,9 +427,11 @@ export const LiveFloatingKeypad: React.FC<LiveFloatingKeypadProps> = ({
           {/* Thanh tiêu đề mini chế độ giọng nói */}
           <div className="flex items-center justify-between gap-1 flex-shrink-0 cursor-move border-b border-white/10 pb-1.5 px-0.5">
             <div className="flex items-center gap-1.5 min-w-0">
-              <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse flex-shrink-0" />
+              <span className={`w-2 h-2 rounded-full flex-shrink-0 ${voiceMicStatus?.active ? 'bg-emerald-400 animate-ping' : 'bg-emerald-400 animate-pulse'}`} />
               <span className="text-[11px] font-bold text-emerald-300 flex-shrink-0">
-                🎙️ Giọng nói
+                {voiceMicStatus?.active
+                  ? (voiceMicStatus.activeDenoiser?.includes('apple_hw') ? '🎙️ Apple HW' : '🎙️ Discord AI')
+                  : '🎙️ Giọng nói'}
               </span>
               {roomName && (
                 <span className="text-[9px] px-1 py-0.5 rounded bg-amber-400/20 text-amber-300 font-mono font-bold truncate max-w-[65px]" title={`Tài khoản: ${roomName}`}>
@@ -500,6 +525,35 @@ export const LiveFloatingKeypad: React.FC<LiveFloatingKeypadProps> = ({
               })
             )}
           </div>
+
+          {/* Tóm tắt nhanh Top 3 nhà cao nhất ngay dưới lưới số khi có kết quả */}
+          {roundResult && roundResult.topPlayers && roundResult.topPlayers.length > 0 && (
+            <div className="mt-auto pt-1 border-t border-amber-400/30 space-y-1 flex-shrink-0">
+              <div className="flex items-center gap-1 text-[10px] font-black text-amber-300">
+                <Trophy className="w-3 h-3 text-amber-400" />
+                <span>TOP 3 CAO NHẤT</span>
+              </div>
+              <div className="grid grid-cols-3 gap-1">
+                {roundResult.topPlayers.slice(0, 3).map((p, idx) => (
+                  <div
+                    key={`${p.name}-${idx}`}
+                    className={`rounded-md px-1.5 py-1 border text-center ${
+                      idx === 0
+                        ? 'bg-amber-500/25 border-amber-400/70 text-amber-200'
+                        : idx === 1
+                        ? 'bg-slate-400/20 border-slate-300/50 text-slate-100'
+                        : 'bg-orange-500/20 border-orange-400/50 text-orange-200'
+                    }`}
+                  >
+                    <div className="text-[10px] font-black truncate">
+                      {idx === 0 ? '🥇' : idx === 1 ? '🥈' : '🥉'} {p.name}
+                    </div>
+                    <div className="text-[9px] font-bold truncate opacity-90">{p.resultTitle}</div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </>
       ) : (
         /* ================= GIAO DIỆN BÀN PHÍM BẤM TAY 16 NÚT ================= */
