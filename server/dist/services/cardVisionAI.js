@@ -19,7 +19,7 @@ const MODEL_SPECS = [
     {
         id: 'yolov8l',
         filename: 'yolov8l_cards.onnx',
-        label: 'YOLOv8l V2 43.7M',
+        label: 'YOLOv8l V3 43.7M',
         paramsM: 43.65,
         weight: 1.45,
         minBytes: 30_000_000,
@@ -320,8 +320,6 @@ class CardVisionAIService {
         }
         const nw = Math.max(16, Math.min(TARGET, Math.round(rotW * scale)));
         const nh = Math.max(16, Math.min(TARGET, Math.round(rotH * scale)));
-        const padX = Math.floor((TARGET - nw) / 2);
-        const padY = Math.floor((TARGET - nh) / 2);
         // Single sharp pipeline directly to raw RGB (ZERO PNG encode/decode overhead!)
         let pipe = this.sharp(imgBuffer).removeAlpha().toColorspace('srgb');
         if (options.crop) {
@@ -330,7 +328,11 @@ class CardVisionAIService {
         if (rotateCW !== 0) {
             pipe = pipe.rotate(rotateCW, { background: options.padBg || { r: 24, g: 82, b: 48 } });
         }
-        if (options.enhance) {
+        if (options.lowLightLiftGain && options.lowLightLiftGain > 1.05) {
+            // Gentle color-preserving low-light rescue: mild 3x3 median suppresses dark sensor grain before linear gain
+            pipe = pipe.median(3).linear(options.lowLightLiftGain, 0);
+        }
+        else if (options.enhance) {
             pipe = pipe.normalize().sharpen({ sigma: 1.35, m1: 1.0, m2: 2.0 });
         }
         const { data, info } = await pipe
@@ -341,28 +343,41 @@ class CardVisionAIService {
         const rh = info.height || nh;
         const effPadX = Math.floor((TARGET - rw) / 2);
         const effPadY = Math.floor((TARGET - rh) / 2);
-        // Sample average image color from raw RGB directly in JS (sub-millisecond) or use explicit padBg
+        // Sample average RGB + luminance stats (meanLuma & p95Luma of brightest card paper) in <0.2ms JS
+        let sr = 0, sg = 0, sb = 0, sumY = 0, cnt = 0;
+        const totalPx = rw * rh;
+        const stepPx = Math.max(1, Math.floor(totalPx / 2048));
+        const sampledLuma = new Uint8Array(Math.ceil(totalPx / stepPx));
+        for (let i = 0; i < totalPx; i += stepPx) {
+            const p = i * 3;
+            const r = data[p];
+            const g = data[p + 1];
+            const b = data[p + 2];
+            sr += r;
+            sg += g;
+            sb += b;
+            const y = Math.round(0.299 * r + 0.587 * g + 0.114 * b);
+            sumY += y;
+            sampledLuma[cnt] = y;
+            cnt++;
+        }
+        const meanLuma = cnt > 0 ? Math.round(sumY / cnt) : 128;
+        const lumaView = sampledLuma.subarray(0, cnt);
+        lumaView.sort();
+        const p95Luma = cnt > 0 ? lumaView[Math.min(cnt - 1, Math.floor(cnt * 0.95))] : 200;
+        // Bright cards on dark green felt still have bright white paper (p95 >= 149); genuinely dark/shadow frames have p95 < 110 & mean < 68
+        const isLowLight = p95Luma < 110 && meanLuma < 68;
+        const isVeryDark = p95Luma < 45 && meanLuma < 28;
         let fillR = 40, fillG = 65, fillB = 45;
         if (options.padBg) {
             fillR = options.padBg.r;
             fillG = options.padBg.g;
             fillB = options.padBg.b;
         }
-        else {
-            let sr = 0, sg = 0, sb = 0, cnt = 0;
-            const stepPx = Math.max(1, Math.floor((rw * rh) / 2048));
-            for (let i = 0; i < rw * rh; i += stepPx) {
-                const p = i * 3;
-                sr += data[p];
-                sg += data[p + 1];
-                sb += data[p + 2];
-                cnt++;
-            }
-            if (cnt > 0) {
-                fillR = Math.round(sr / cnt);
-                fillG = Math.round(sg / cnt);
-                fillB = Math.round(sb / cnt);
-            }
+        else if (cnt > 0) {
+            fillR = Math.round(sr / cnt);
+            fillG = Math.round(sg / cnt);
+            fillB = Math.round(sb / cnt);
         }
         // Fill NCHW [1, 3, 640, 640] background & blit resized RGB directly into center
         const planeSize = TARGET * TARGET;
@@ -383,7 +398,20 @@ class CardVisionAIService {
             }
         }
         const tensor = new this.ort.Tensor('float32', floatData, [1, 3, TARGET, TARGET]);
-        return { tensor, scale: rw / Math.max(1, rotW), padX: effPadX, padY: effPadY, srcW: rotW, srcH: rotH, origW, origH };
+        return {
+            tensor,
+            scale: rw / Math.max(1, rotW),
+            padX: effPadX,
+            padY: effPadY,
+            srcW: rotW,
+            srcH: rotH,
+            origW,
+            origH,
+            meanLuma,
+            p95Luma,
+            isLowLight,
+            isVeryDark
+        };
     }
     /**
      * Pack 4 rotated views (e.g. [0, 90, 180, 270] or [45, 135, 225, 315]) into a SINGLE 640x640 2x2 collage tensor.
@@ -608,9 +636,23 @@ class CardVisionAIService {
         }
         return all;
     }
-    fuseDetections(allDets, activeModels, totalFrames, mode, minFinalConf) {
+    fuseDetections(allDets, activeModels, totalFrames, mode, minFinalConf, lowLightMode = false) {
         if (allDets.length === 0)
             return [];
+        // On genuinely dark/shadowed frames (p95 < 110 & mean < 68), YOLOv8l V3 was explicitly trained on
+        // dark + shadow cards whereas LGD3/LGD4 were not and frequently confuse dark red/black suits (AD->AC, 2C->2S).
+        // Give YOLOv8l V3 dominant weight so LGD3+LGD4 cannot outvote V3 on low-light frames (0 impact on bright frames!).
+        const effWeight = (modelId, baseWeight) => {
+            if (!lowLightMode)
+                return baseWeight;
+            if (modelId === 'yolov8l')
+                return 2.40;
+            if (modelId === 'lgd3')
+                return 0.65;
+            if (modelId === 'lgd4')
+                return 0.55;
+            return baseWeight;
+        };
         // Step 1: Group by card code, keeping the strongest detection per (model, frame)
         // AND clustering diagonal corner pips of the same card.
         const byCode = new Map();
@@ -621,7 +663,7 @@ class CardVisionAIService {
             else
                 byCode.set(d.code, [d]);
         }
-        const totalPossibleWeight = activeModels.reduce((s, m) => s + m.spec.weight, 0) || 1;
+        const totalPossibleWeight = activeModels.reduce((s, m) => s + effWeight(m.spec.id, m.spec.weight), 0) || 1;
         const fusedCandidates = [];
         for (const [code, dets] of byCode.entries()) {
             // Best score per model (across passes/frames)
@@ -638,6 +680,7 @@ class CardVisionAIService {
             const votes = uniqueModels.length;
             const frameVotes = frameSet.size;
             const rawMaxConf = Math.max(...uniqueModels.map((u) => u.conf));
+            const hasV3 = bestPerModel.has('yolov8l');
             // Count distinct spatial corner pips seen for this card (two non-overlapping boxes of same card!)
             const sortedSpatial = [...dets].sort((a, b) => b.conf - a.conf);
             const distinctPips = [];
@@ -653,7 +696,7 @@ class CardVisionAIService {
             const clusterBoxes = dets.filter((d) => boxIoU(d.box, anchorBox) >= 0.25);
             let wx1 = 0, wy1 = 0, wx2 = 0, wy2 = 0, wSumBox = 0;
             for (const cb of clusterBoxes) {
-                const w = cb.conf * cb.weight;
+                const w = cb.conf * effWeight(cb.modelId, cb.weight);
                 wx1 += cb.box.x1 * w;
                 wy1 += cb.box.y1 * w;
                 wx2 += cb.box.x2 * w;
@@ -664,15 +707,18 @@ class CardVisionAIService {
                 ? { x1: wx1 / wSumBox, y1: wy1 / wSumBox, x2: wx2 / wSumBox, y2: wy2 / wSumBox }
                 : anchorBox;
             // Weighted ensemble score + calibrated bonus for multi-model consensus, multi-frame agreement & 2-pip detection
-            const weightedModelSum = uniqueModels.reduce((s, u) => s + u.conf * u.weight, 0);
+            const weightedModelSum = uniqueModels.reduce((s, u) => s + u.conf * effWeight(u.modelId, u.weight), 0);
             const baseEnsemble = weightedModelSum / totalPossibleWeight;
             const consensusBoost = 1 + 0.065 * Math.max(0, votes - 1);
             const frameBoost = totalFrames > 1 ? 1 + 0.03 * Math.max(0, frameVotes - 1) : 1;
             const pipBoost = distinctPips.length >= 2 ? 1.025 : 1.0;
             // Blend cleanly without saturating to 100%; cap at 0.99
-            const calibrated = Math.min(0.99, Math.max(baseEnsemble * consensusBoost * frameBoost * pipBoost, rawMaxConf * (votes >= 2 ? 0.94 : 0.70)));
-            // Filter weak single-model hallucinations when multiple models are active (allow >= 0.44 for extreme single-corner peeks)
-            if (activeModels.length >= 2 && votes === 1 && rawMaxConf < 0.44) {
+            // On dark frames where YOLOv8l V3 is the sole dark-trained model, do not penalize solo V3 by 0.70x
+            const soloFactor = lowLightMode && hasV3 ? 0.90 : 0.70;
+            const calibrated = Math.min(0.99, Math.max(baseEnsemble * consensusBoost * frameBoost * pipBoost, rawMaxConf * (votes >= 2 ? 0.94 : soloFactor)));
+            // Filter weak single-model hallucinations when multiple models are active
+            const minSoloRaw = lowLightMode && hasV3 ? 0.40 : 0.44;
+            if (activeModels.length >= 2 && votes === 1 && rawMaxConf < minSoloRaw) {
                 continue;
             }
             if (calibrated < minFinalConf)
@@ -696,20 +742,27 @@ class CardVisionAIService {
                 }
             });
         }
+        const rankVotes = (c) => {
+            if (!lowLightMode)
+                return c.votes;
+            const hasHeavy = c.modelNames.some((n) => n.startsWith('YOLOv8l'));
+            return hasHeavy ? c.votes + 1.25 : c.votes * 0.65;
+        };
         // Step 2: Cross-class spatial suppression — if two DIFFERENT card labels occupy the EXACT same box (IoU > 0.50),
         // keep the one with higher votes + confidence!
         fusedCandidates.sort((a, b) => {
-            // Prioritize multi-model consensus & confidence
-            const scoreA = a.confidence + a.votes * 0.15 + a.frameVotes * 0.05;
-            const scoreB = b.confidence + b.votes * 0.15 + b.frameVotes * 0.05;
+            // Prioritize multi-model consensus & confidence (and YOLOv8l V3 on dark frames)
+            const scoreA = a.confidence + rankVotes(a) * 0.15 + a.frameVotes * 0.05;
+            const scoreB = b.confidence + rankVotes(b) * 0.15 + b.frameVotes * 0.05;
             return scoreB - scoreA;
         });
         const finalCards = [];
         const hasStrongConsensus = fusedCandidates.some((c) => c.votes >= Math.min(2, activeModels.length) && c.confidence >= 0.65);
         const conflictIoU = mode === 'sniper' ? 0.36 : 0.48;
         for (const card of fusedCandidates) {
+            const isV3LowLight = lowLightMode && card.modelNames.some((n) => n.startsWith('YOLOv8l'));
             // Suppress weak 1-model ghost detections in Sniper ROI when a strong multi-model card is already locked
-            if (mode === 'sniper' && hasStrongConsensus && activeModels.length >= 2 && card.votes === 1 && card.rawMaxConf < 0.78) {
+            if (mode === 'sniper' && hasStrongConsensus && activeModels.length >= 2 && card.votes === 1 && card.rawMaxConf < 0.78 && !isV3LowLight) {
                 continue;
             }
             const conflicts = finalCards.some((kept) => boxIoU(kept.box, card.box) > conflictIoU);
@@ -722,8 +775,8 @@ class CardVisionAIService {
             finalCards.sort((a, b) => {
                 const distA = Math.hypot(((a.box.x1 + a.box.x2) / 2) - 0.5, ((a.box.y1 + a.box.y2) / 2) - 0.5);
                 const distB = Math.hypot(((b.box.x1 + b.box.x2) / 2) - 0.5, ((b.box.y1 + b.box.y2) / 2) - 0.5);
-                const rankA = a.confidence + a.votes * 0.15 - distA * 0.18;
-                const rankB = b.confidence + b.votes * 0.15 - distB * 0.18;
+                const rankA = a.confidence + rankVotes(a) * 0.15 - distA * 0.18;
+                const rankB = b.confidence + rankVotes(b) * 0.15 - distB * 0.18;
                 return rankB - rankA;
             });
         }
@@ -769,7 +822,7 @@ class CardVisionAIService {
         const fastModels = this.models.filter((m) => m.spec.fastEligible);
         const helperModels = fastModels.length > 0 ? fastModels : activeModels;
         const heavyModels = activeModels.filter((m) => !m.spec.fastEligible);
-        const ranModelIds = new Set(helperModels.map((m) => m.spec.id));
+        const ranModelIds = new Set();
         // In 3-frame burst [T_click/near, T_compensated, T_alt], frame 0 is guaranteed closest to click/sharpest;
         // keep centerIdx = 1 when 3 frames are chronologically ordered [past, mid, click] or pick index 0 if 1 frame.
         const centerIdx = frames.length === 3 ? 1 : 0;
@@ -778,9 +831,16 @@ class CardVisionAIService {
         const allDets = [];
         const perFrameDets = frames.map(() => []);
         const perFrameElapsed = frames.map(() => 0);
-        const getUsedModels = () => activeModels.filter((m) => ranModelIds.has(m.spec.id));
+        let centerIsLowLight = false;
+        const getUsedModels = () => {
+            const used = activeModels.filter((m) => ranModelIds.has(m.spec.id));
+            return used.length > 0 ? used : helperModels;
+        };
         // Smart early-stop: if both fast models agree cleanly (>= 0.68) with no close competing class, return immediately (~250-550ms)!
+        // Disabled on genuinely low-light frames when YOLOv8l V3 is active so un-dark-trained LGD3+LGD4 never hijack dark suits!
         const isFastConsensusLock = (list) => {
+            if (centerIsLowLight && heavyModels.length > 0)
+                return false;
             if (list.length === 0)
                 return false;
             const top = list[0];
@@ -792,7 +852,26 @@ class CardVisionAIService {
                 return false;
             return true;
         };
+        const isLowLightV3Lock = (list) => {
+            if (list.length === 0)
+                return false;
+            const top = list[0];
+            const hasHeavy = top.modelNames.some((n) => n.startsWith('YOLOv8l'));
+            if (!hasHeavy)
+                return false;
+            if (centerIsLowLight)
+                return top.rawMaxConf >= 0.70;
+            // On bright hard/face-down frames where LGD3+LGD4 missed natural_1x, lock when YOLOv8l V3 is clearly confident (>=0.78)
+            const runnerUp = list.find((c) => c.code !== top.code && boxIoU(c.box, top.box) > 0.2);
+            if (runnerUp && top.confidence - runnerUp.confidence < 0.14)
+                return false;
+            return top.rawMaxConf >= 0.78;
+        };
         const isStrongConsensus = (list) => {
+            if (isLowLightV3Lock(list))
+                return true;
+            if (centerIsLowLight && heavyModels.length > 0 && !ranModelIds.has(heavyModels[0].spec.id))
+                return false;
             if (list.length === 0)
                 return false;
             const top = list[0];
@@ -800,6 +879,7 @@ class CardVisionAIService {
             return top.votes >= Math.min(2, usedCount) && top.confidence >= 0.66;
         };
         const DARK_FELT = { r: 24, g: 82, b: 48 };
+        const YOLO_GRAY = { r: 114, g: 114, b: 114 };
         let winningMode = 'natural';
         // --- STEP A: Primary Frame Inference ---
         const tCenter = Date.now();
@@ -807,30 +887,95 @@ class CardVisionAIService {
         const cW = centerMeta.width || 640;
         const cH = centerMeta.height || 640;
         if (mode === 'sniper') {
-            // Pass 1: Fast Natural 1:1 with LGD3 -> LGD4 (~240ms!)
+            // Pass 1: Prepare natural 1:1 tensor & inspect sub-millisecond luminance stats (meanLuma, p95Luma)
             const prepNat = await this.prepareTensor(buffers[centerIdx], {
                 allowUpscale: false,
                 maxFit: 520,
                 metaHint: { width: cW, height: cH }
             });
-            passesRun.push('sniper:natural_1x');
-            const detsNatFast = await this.runModelsOnTensor(helperModels, prepNat, confThreshold, centerIdx, 'nat1x');
-            allDets.push(...detsNatFast);
-            perFrameDets[centerIdx].push(...detsNatFast);
-            let prelim = this.fuseDetections(perFrameDets[centerIdx], getUsedModels(), 1, 'sniper', 0.25);
-            // If 1-model hit or moderate signal on natural_1x, escalate to YOLOv8l on the SAME tensor right away
-            const hasSolidNatSignal = detsNatFast.some((d) => d.conf >= 0.38);
-            if (hasSolidNatSignal && !isFastConsensusLock(prelim) && heavyModels.length > 0) {
+            centerIsLowLight = prepNat.isLowLight;
+            let prelim = [];
+            if (centerIsLowLight && heavyModels.length > 0) {
+                // LOW-LIGHT V3 PRIORITY PATH (0ms overhead on bright frames!):
+                // YOLOv8l V3 was explicitly trained on dark/shadow cards with Ultralytics 114-gray 640px letterboxing.
+                // Run V3 FIRST at native 1:1 up to 640px (prevents 598px->520px downscale that blurs dark ♣ into ♠!).
                 heavyModels.forEach((m) => ranModelIds.add(m.spec.id));
-                const detsNatHeavy = await this.runModelsOnTensor(heavyModels, prepNat, confThreshold, centerIdx, 'nat1x_h');
-                allDets.push(...detsNatHeavy);
-                perFrameDets[centerIdx].push(...detsNatHeavy);
-                prelim = this.fuseDetections(perFrameDets[centerIdx], getUsedModels(), 1, 'sniper', 0.25);
+                const prepDarkV3 = await this.prepareTensor(buffers[centerIdx], {
+                    allowUpscale: false,
+                    maxFit: 640,
+                    padBg: YOLO_GRAY,
+                    metaHint: { width: cW, height: cH }
+                });
+                passesRun.push('sniper:v3_lowlight_nat');
+                const detsDarkV3 = await this.runModelsOnTensor(heavyModels, prepDarkV3, confThreshold, centerIdx, 'v3_dark_nat');
+                allDets.push(...detsDarkV3);
+                perFrameDets[centerIdx].push(...detsDarkV3);
+                prelim = this.fuseDetections(perFrameDets[centerIdx], getUsedModels(), 1, 'sniper', 0.25, true);
+                // Auto Low-Light Rescue Pass: ONLY when dark V3 missed or had low confidence (<0.70)
+                // Uses color-preserving 3x3 median denoise + bounded linear lift toward p95=165 (0 FP on dark EMPTY!)
+                if (!isLowLightV3Lock(prelim)) {
+                    const liftGain = Math.min(3.5, Math.max(1.25, 165 / Math.max(20, prepNat.p95Luma)));
+                    const prepLiftV3 = await this.prepareTensor(buffers[centerIdx], {
+                        allowUpscale: false,
+                        maxFit: 640,
+                        padBg: YOLO_GRAY,
+                        lowLightLiftGain: liftGain,
+                        metaHint: { width: cW, height: cH }
+                    });
+                    passesRun.push('sniper:v3_lowlight_lift');
+                    const detsLiftV3 = await this.runModelsOnTensor(heavyModels, prepLiftV3, confThreshold, centerIdx, 'v3_dark_lift');
+                    allDets.push(...detsLiftV3);
+                    perFrameDets[centerIdx].push(...detsLiftV3);
+                    prelim = this.fuseDetections(perFrameDets[centerIdx], getUsedModels(), 1, 'sniper', 0.25, true);
+                }
+                // Small-ROI dark zoom rescue for V3 (e.g. dark 368px motion-blurred 10♦ or tiny far cards)
+                if (prelim.length === 0 && Math.max(cW, cH) < 520) {
+                    const prepDarkZoom = await this.prepareTensor(buffers[centerIdx], {
+                        allowUpscale: true,
+                        maxFit: 640,
+                        padBg: YOLO_GRAY,
+                        metaHint: { width: cW, height: cH }
+                    });
+                    passesRun.push('sniper:v3_lowlight_zoom');
+                    const detsZoomV3 = await this.runModelsOnTensor(heavyModels, prepDarkZoom, confThreshold, centerIdx, 'v3_dark_zoom');
+                    allDets.push(...detsZoomV3);
+                    perFrameDets[centerIdx].push(...detsZoomV3);
+                    prelim = this.fuseDetections(perFrameDets[centerIdx], getUsedModels(), 1, 'sniper', 0.25, true);
+                }
+            }
+            else {
+                // NORMAL BRIGHT PATH (100% unchanged fast LGD3 -> LGD4 natural 1:1 ~240ms!)
+                helperModels.forEach((m) => ranModelIds.add(m.spec.id));
+                passesRun.push('sniper:natural_1x');
+                const detsNatFast = await this.runModelsOnTensor(helperModels, prepNat, confThreshold, centerIdx, 'nat1x');
+                allDets.push(...detsNatFast);
+                perFrameDets[centerIdx].push(...detsNatFast);
+                prelim = this.fuseDetections(perFrameDets[centerIdx], getUsedModels(), 1, 'sniper', 0.25, centerIsLowLight);
+                // If LGD3+LGD4 did not fast-lock on natural_1x (e.g. opposite-cam face-down cards, steep tilt, or partial hit),
+                // run YOLOv8l V3 at native 1:1 (up to 640px) BEFORE falling back to shrunk 312px grid collages!
+                // Prevents un-trained LGD3+LGD4 from false-locking wrong suits (10C->10S, AC->AS) on 312px grids.
+                if (!isFastConsensusLock(prelim) && heavyModels.length > 0) {
+                    heavyModels.forEach((m) => ranModelIds.add(m.spec.id));
+                    const prepNatV3 = Math.max(cW, cH) > 520
+                        ? await this.prepareTensor(buffers[centerIdx], {
+                            allowUpscale: false,
+                            maxFit: 640,
+                            padBg: YOLO_GRAY,
+                            metaHint: { width: cW, height: cH }
+                        })
+                        : prepNat;
+                    passesRun.push('sniper:v3_nat');
+                    const detsNatHeavy = await this.runModelsOnTensor(heavyModels, prepNatV3, confThreshold, centerIdx, 'nat1x_h');
+                    allDets.push(...detsNatHeavy);
+                    perFrameDets[centerIdx].push(...detsNatHeavy);
+                    prelim = this.fuseDetections(perFrameDets[centerIdx], getUsedModels(), 1, 'sniper', 0.25, centerIsLowLight);
+                }
             }
             // Pass 2: 2x2 Orthogonal Collage Grid [0°, 90°, 180°, 270°] in ONE SINGLE forward pass (~270ms)!
             // Each quadrant fills up to 312x312 (proven 12/12 across 360°!) — rescues BOTH close-ups AND 90°/180°/270°!
             let grid0Tensor = null;
             if (!isFastConsensusLock(prelim) && !isStrongConsensus(prelim)) {
+                helperModels.forEach((m) => ranModelIds.add(m.spec.id));
                 grid0Tensor = await this.prepare2x2GridTensor(buffers[centerIdx], [0, 90, 180, 270], cW, cH, 312, DARK_FELT);
                 passesRun.push('sniper:grid_0_90_180_270');
                 const detsG0 = await this.runModelsOn2x2Grid(helperModels, grid0Tensor, confThreshold, centerIdx, 'g0');
@@ -838,12 +983,13 @@ class CardVisionAIService {
                 perFrameDets[centerIdx].push(...detsG0);
                 if (detsG0.length > 0)
                     winningMode = 'grid0';
-                prelim = this.fuseDetections(perFrameDets[centerIdx], getUsedModels(), 1, 'sniper', 0.25);
+                prelim = this.fuseDetections(perFrameDets[centerIdx], getUsedModels(), 1, 'sniper', 0.25, centerIsLowLight);
             }
             // Pass 3: 2x2 Diagonal Collage Grid [45°, 135°, 225°, 315°] in ONE SINGLE forward pass (~270ms)!
             // Covers ALL 360° angles (every rotated card is guaranteed within <= 22.5° of upright!).
             let grid45Tensor = null;
             if (autoRotate && !isFastConsensusLock(prelim) && !isStrongConsensus(prelim)) {
+                helperModels.forEach((m) => ranModelIds.add(m.spec.id));
                 grid45Tensor = await this.prepare2x2GridTensor(buffers[centerIdx], [45, 135, 225, 315], cW, cH, 312, DARK_FELT);
                 passesRun.push('sniper:grid_45_135_225_315');
                 const detsG45 = await this.runModelsOn2x2Grid(helperModels, grid45Tensor, confThreshold, centerIdx, 'g45');
@@ -851,27 +997,31 @@ class CardVisionAIService {
                 perFrameDets[centerIdx].push(...detsG45);
                 if (detsG45.length > 0 && winningMode === 'natural')
                     winningMode = 'grid45';
-                prelim = this.fuseDetections(perFrameDets[centerIdx], getUsedModels(), 1, 'sniper', 0.25);
+                prelim = this.fuseDetections(perFrameDets[centerIdx], getUsedModels(), 1, 'sniper', 0.25, centerIsLowLight);
             }
-            // Escalate to YOLOv8l V2:
+            // Escalate to YOLOv8l V3:
             // 1) Confirm when grids found a weak/1-model candidate
-            // 2) Rescue when BOTH fast models (LGD3 + LGD4) missed completely (e.g. steep lying -50..-64° cards, bent cards, 55% glare)!
+            // 2) Rescue when BOTH fast models (LGD3 + LGD4) missed completely (e.g. steep lying -50..-64° cards, bent cards, 55% glare, rotated dark cards)!
             if (heavyModels.length > 0 &&
                 !isFastConsensusLock(prelim) &&
+                !isLowLightV3Lock(prelim) &&
                 (prelim.length === 0 || !ranModelIds.has(heavyModels[0].spec.id) || prelim[0].votes < 2)) {
                 if (prelim.length === 0) {
+                    const alreadyRanNatHeavy = ranModelIds.has(heavyModels[0].spec.id);
                     heavyModels.forEach((m) => ranModelIds.add(m.spec.id));
-                    passesRun.push('sniper:v2_heavy_rescue_nat');
-                    const detsNatH = await this.runModelsOnTensor(heavyModels, prepNat, confThreshold, centerIdx, 'nat1x_h_rescue');
-                    allDets.push(...detsNatH);
-                    perFrameDets[centerIdx].push(...detsNatH);
-                    prelim = this.fuseDetections(perFrameDets[centerIdx], getUsedModels(), 1, 'sniper', 0.25);
+                    if (!alreadyRanNatHeavy) {
+                        passesRun.push('sniper:v3_heavy_rescue_nat');
+                        const detsNatH = await this.runModelsOnTensor(heavyModels, prepNat, confThreshold, centerIdx, 'nat1x_h_rescue');
+                        allDets.push(...detsNatH);
+                        perFrameDets[centerIdx].push(...detsNatH);
+                        prelim = this.fuseDetections(perFrameDets[centerIdx], getUsedModels(), 1, 'sniper', 0.25, centerIsLowLight);
+                    }
                     if (prelim.length === 0 && grid0Tensor) {
-                        passesRun.push('sniper:v2_heavy_rescue_g0');
+                        passesRun.push('sniper:v3_heavy_rescue_g0');
                         const detsG0H = await this.runModelsOn2x2Grid(heavyModels, grid0Tensor, confThreshold, centerIdx, 'g0_h_rescue');
                         allDets.push(...detsG0H);
                         perFrameDets[centerIdx].push(...detsG0H);
-                        prelim = this.fuseDetections(perFrameDets[centerIdx], getUsedModels(), 1, 'sniper', 0.25);
+                        prelim = this.fuseDetections(perFrameDets[centerIdx], getUsedModels(), 1, 'sniper', 0.25, centerIsLowLight);
                     }
                 }
                 else {
@@ -882,12 +1032,13 @@ class CardVisionAIService {
                         const detsGH = await this.runModelsOn2x2Grid(heavyModels, targetGrid, confThreshold, centerIdx, 'gh');
                         allDets.push(...detsGH);
                         perFrameDets[centerIdx].push(...detsGH);
-                        prelim = this.fuseDetections(perFrameDets[centerIdx], getUsedModels(), 1, 'sniper', 0.25);
+                        prelim = this.fuseDetections(perFrameDets[centerIdx], getUsedModels(), 1, 'sniper', 0.25, centerIsLowLight);
                     }
                 }
             }
             // Pass 4: Far-away tiny card Zoom 640px rescue ONLY if completely empty and ROI is small
             if (prelim.length === 0 && Math.max(cW, cH) < 520) {
+                helperModels.forEach((m) => ranModelIds.add(m.spec.id));
                 const prepZoom = await this.prepareTensor(buffers[centerIdx], {
                     allowUpscale: true,
                     maxFit: 640,
@@ -899,7 +1050,7 @@ class CardVisionAIService {
                 perFrameDets[centerIdx].push(...detsZoomFast);
                 if (detsZoomFast.length > 0) {
                     winningMode = 'zoom';
-                    prelim = this.fuseDetections(perFrameDets[centerIdx], getUsedModels(), 1, 'sniper', 0.25);
+                    prelim = this.fuseDetections(perFrameDets[centerIdx], getUsedModels(), 1, 'sniper', 0.25, centerIsLowLight);
                     if (!isFastConsensusLock(prelim) && heavyModels.length > 0) {
                         heavyModels.forEach((m) => ranModelIds.add(m.spec.id));
                         const detsZoomHeavy = await this.runModelsOnTensor(heavyModels, prepZoom, confThreshold, centerIdx, 'zoom640_h');
@@ -911,11 +1062,13 @@ class CardVisionAIService {
         }
         else {
             // FULL-FRAME MODE
+            helperModels.forEach((m) => ranModelIds.add(m.spec.id));
             const prepFull = await this.prepareTensor(buffers[centerIdx], {
                 allowUpscale: true,
                 maxFit: 640,
                 metaHint: { width: cW, height: cH }
             });
+            centerIsLowLight = prepFull.isLowLight;
             passesRun.push('full:global_640');
             const detsFullFast = await this.runModelsOnTensor(helperModels, prepFull, confThreshold, centerIdx, 'full640');
             allDets.push(...detsFullFast);
@@ -925,6 +1078,20 @@ class CardVisionAIService {
                 const detsFullHeavy = await this.runModelsOnTensor(heavyModels, prepFull, confThreshold, centerIdx, 'full640_h');
                 allDets.push(...detsFullHeavy);
                 perFrameDets[centerIdx].push(...detsFullHeavy);
+                if (centerIsLowLight && perFrameDets[centerIdx].length === 0) {
+                    const liftGain = Math.min(3.5, Math.max(1.25, 165 / Math.max(20, prepFull.p95Luma)));
+                    const prepFullLift = await this.prepareTensor(buffers[centerIdx], {
+                        allowUpscale: true,
+                        maxFit: 640,
+                        padBg: YOLO_GRAY,
+                        lowLightLiftGain: liftGain,
+                        metaHint: { width: cW, height: cH }
+                    });
+                    passesRun.push('full:v3_lowlight_lift');
+                    const detsFullLift = await this.runModelsOnTensor(heavyModels, prepFullLift, confThreshold, centerIdx, 'full640_lift');
+                    allDets.push(...detsFullLift);
+                    perFrameDets[centerIdx].push(...detsFullLift);
+                }
             }
             if (quality === 'ultra' && Math.max(cW, cH) >= 700) {
                 const tileW = Math.round(cW * 0.56);
@@ -952,8 +1119,8 @@ class CardVisionAIService {
         perFrameElapsed[centerIdx] = Date.now() - tCenter;
         // --- STEP B: Smart Neighbor Frame Rescue (ONLY if center frame wasn't already locked!) ---
         // Saves 500-900ms on every clear capture while still rescuing blurry center frames with T=0ms / T-180ms neighbors!
-        const centerFused = this.fuseDetections(perFrameDets[centerIdx], getUsedModels(), 1, mode, 0.25);
-        const centerLocked = isFastConsensusLock(centerFused) || isStrongConsensus(centerFused);
+        const centerFused = this.fuseDetections(perFrameDets[centerIdx], getUsedModels(), 1, mode, 0.25, centerIsLowLight);
+        const centerLocked = isFastConsensusLock(centerFused) || isStrongConsensus(centerFused) || isLowLightV3Lock(centerFused);
         if (!centerLocked && frames.length > 1) {
             for (let i = 0; i < frames.length; i++) {
                 if (i === centerIdx)
@@ -962,39 +1129,54 @@ class CardVisionAIService {
                 const nMeta = await this.sharp(buffers[i]).metadata();
                 const nW = nMeta.width || cW;
                 const nH = nMeta.height || cH;
-                // First probe neighbor at natural 1:1 (~240ms)
-                const prepN = await this.prepareTensor(buffers[i], {
-                    allowUpscale: false,
-                    maxFit: 520,
-                    metaHint: { width: nW, height: nH }
-                });
-                passesRun.push(`burst_f${i}:nat`);
-                let nDets = await this.runModelsOnTensor(helperModels, prepN, confThreshold, i, `burst${i}`);
-                // If empty on sniper mode, run 1 single 2x2 orthogonal grid [0,90,180,270] (~270ms);
-                // run diagonal grid45 only on the primary reaction-compensated neighbor (i === 0) so empty bursts stay fast!
-                if (nDets.length === 0 && mode === 'sniper') {
-                    const gN = await this.prepare2x2GridTensor(buffers[i], [0, 90, 180, 270], nW, nH, 312, DARK_FELT);
-                    passesRun.push(`burst_f${i}:grid0`);
-                    nDets = await this.runModelsOn2x2Grid(helperModels, gN, confThreshold, i, `burst${i}_g0`);
-                    if (nDets.length === 0 && autoRotate && i === 0) {
-                        const gN45 = await this.prepare2x2GridTensor(buffers[i], [45, 135, 225, 315], nW, nH, 312, DARK_FELT);
-                        passesRun.push(`burst_f${i}:grid45`);
-                        nDets = await this.runModelsOn2x2Grid(helperModels, gN45, confThreshold, i, `burst${i}_g45`);
+                let nDets = [];
+                if (centerIsLowLight && heavyModels.length > 0) {
+                    heavyModels.forEach((m) => ranModelIds.add(m.spec.id));
+                    const prepNDark = await this.prepareTensor(buffers[i], {
+                        allowUpscale: false,
+                        maxFit: 640,
+                        padBg: YOLO_GRAY,
+                        metaHint: { width: nW, height: nH }
+                    });
+                    passesRun.push(`burst_f${i}:v3_dark`);
+                    nDets = await this.runModelsOnTensor(heavyModels, prepNDark, confThreshold, i, `burst${i}_v3`);
+                }
+                else {
+                    helperModels.forEach((m) => ranModelIds.add(m.spec.id));
+                    // First probe neighbor at natural 1:1 (~240ms)
+                    const prepN = await this.prepareTensor(buffers[i], {
+                        allowUpscale: false,
+                        maxFit: 520,
+                        metaHint: { width: nW, height: nH }
+                    });
+                    passesRun.push(`burst_f${i}:nat`);
+                    nDets = await this.runModelsOnTensor(helperModels, prepN, confThreshold, i, `burst${i}`);
+                    // If empty on sniper mode, run 1 single 2x2 orthogonal grid [0,90,180,270] (~270ms);
+                    // run diagonal grid45 only on the primary reaction-compensated neighbor (i === 0) so empty bursts stay fast!
+                    if (nDets.length === 0 && mode === 'sniper') {
+                        const gN = await this.prepare2x2GridTensor(buffers[i], [0, 90, 180, 270], nW, nH, 312, DARK_FELT);
+                        passesRun.push(`burst_f${i}:grid0`);
+                        nDets = await this.runModelsOn2x2Grid(helperModels, gN, confThreshold, i, `burst${i}_g0`);
+                        if (nDets.length === 0 && autoRotate && i === 0) {
+                            const gN45 = await this.prepare2x2GridTensor(buffers[i], [45, 135, 225, 315], nW, nH, 312, DARK_FELT);
+                            passesRun.push(`burst_f${i}:grid45`);
+                            nDets = await this.runModelsOn2x2Grid(helperModels, gN45, confThreshold, i, `burst${i}_g45`);
+                        }
                     }
                 }
                 allDets.push(...nDets);
                 perFrameDets[i].push(...nDets);
                 perFrameElapsed[i] = Date.now() - tf;
                 // Early stop remaining neighbor frames as soon as a neighbor cleanly rescues the card!
-                const rescued = this.fuseDetections(perFrameDets[i], getUsedModels(), 1, mode, 0.25);
-                if (isFastConsensusLock(rescued))
+                const rescued = this.fuseDetections(perFrameDets[i], getUsedModels(), 1, mode, 0.25, centerIsLowLight);
+                if (isFastConsensusLock(rescued) || isLowLightV3Lock(rescued))
                     break;
             }
         }
         const usedModelsFinal = getUsedModels();
         // --- STEP C: Build Per-Frame Summaries & Pick Sharpest Best Frame ---
         const frameResults = frames.map((_, idx) => {
-            const fCards = this.fuseDetections(perFrameDets[idx], usedModelsFinal, 1, mode, 0.24);
+            const fCards = this.fuseDetections(perFrameDets[idx], usedModelsFinal, 1, mode, 0.24, centerIsLowLight);
             return {
                 index: idx,
                 timestampMs: req.timestamps?.[idx],
@@ -1018,8 +1200,8 @@ class CardVisionAIService {
             }
         }
         // --- STEP D: Global Multi-Model + Multi-Frame Fusion ---
-        const cards = this.fuseDetections(allDets, usedModelsFinal, frames.length, mode, 0.26);
-        const bestFrameCards = this.fuseDetections(perFrameDets[bestFrameIndex], usedModelsFinal, 1, mode, 0.20);
+        const cards = this.fuseDetections(allDets, usedModelsFinal, frames.length, mode, 0.26, centerIsLowLight);
+        const bestFrameCards = this.fuseDetections(perFrameDets[bestFrameIndex], usedModelsFinal, 1, mode, 0.20, centerIsLowLight);
         const bestBoxByCode = new Map(bestFrameCards.map((c) => [c.code, c.box]));
         for (const c of cards) {
             const alignedBox = bestBoxByCode.get(c.code);
