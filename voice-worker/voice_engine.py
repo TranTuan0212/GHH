@@ -1543,10 +1543,16 @@ class VoiceSessionProcessor:
                     continue
                 owner_boost = boosted
 
-            # Per-word log-prob gate (stricter for solo conversational words like "dạ"/"bỏ"/"tư" & right after chatter)
+            # Per-word log-prob gate (trust clear subsequent words once inside a verified 14-card sequence)
+            in_card_sequence = (
+                (emitted_any or has_recent_context)
+                and not in_chatter_cooldown
+                and (len(uncomm_words) <= 1 or uncomm_hit_ratio >= 0.78)
+            )
+
             def _calc_min_lp(word_txt: str) -> float:
                 mlp = sens.zip_ace_subword_min_lp if word_txt in ACE_MULTI_SUBWORD_WORDS else sens.zip_core_min_lp
-                if len(uncomm_words) <= 1 and word_txt in SOLO_CHATTER_PRONE_WORDS:
+                if not in_card_sequence and len(uncomm_words) <= 1 and word_txt in SOLO_CHATTER_PRONE_WORDS:
                     mlp = max(mlp, -1.15 if sens.name == "sensitive" else -0.95)
                 if is_ambient_faint:
                     mlp = max(mlp, -0.70)
@@ -1558,7 +1564,9 @@ class VoiceSessionProcessor:
                 else:
                     if owner_boost:
                         mlp -= 0.25
-                    if w_pk >= 0.08 and w_room_snr >= 7.0 and word_txt not in SOLO_CHATTER_PRONE_WORDS:
+                    if in_card_sequence and w_pk >= 0.08 and w_room_snr >= 7.0:
+                        mlp = min(mlp, -2.75)
+                    elif w_pk >= 0.08 and w_room_snr >= 7.0 and word_txt not in SOLO_CHATTER_PRONE_WORDS:
                         mlp -= 0.45
                 return mlp
 
@@ -1566,17 +1574,22 @@ class VoiceSessionProcessor:
             card_val = active_word_map[wsp.word]
             is_custom_alias = wsp.word not in CORE_CARD_WORD_MAP
 
-            if wsp.has_log_prob and wsp.avg_log_prob < min_lp:
-                # Suppress confusing Mơ hồ logs for decaying trailing echoes of an already-emitted syllable
-                tail_ref = prior_emitted_info or self._last_emitted_word_info
-                is_trailing_echo = False
-                if tail_ref is not None:
-                    prev_val, prev_mid = tail_ref
-                    gap_tail = abs(abs_mid - prev_mid)
-                    related_echo = (prev_val == card_val) or (prev_val == "__hidden__" and wsp.word in {"k", "c"})
-                    if related_echo and gap_tail <= int(SAMPLE_RATE_16K * 0.55) and not self._has_energy_valley_between(prev_mid, abs_mid):
-                        is_trailing_echo = True
+            # Detect weak co-decaying trailing sub-tokens of an already-emitted syllable BEFORE thresholding
+            tail_ref = prior_emitted_info or self._last_emitted_word_info
+            is_trailing_echo = False
+            if tail_ref is not None:
+                prev_val, prev_mid = tail_ref
+                gap_tail = abs(abs_mid - prev_mid)
+                related_echo = (prev_val == card_val) or (prev_val == "__hidden__" and wsp.word in {"k", "c"})
+                if related_echo and gap_tail <= int(SAMPLE_RATE_16K * 0.55) and not self._has_energy_valley_between(prev_mid, abs_mid):
+                    is_trailing_echo = True
 
+            if is_trailing_echo and wsp.has_log_prob and wsp.avg_log_prob < -1.55:
+                if is_old_token:
+                    max_committed_abs = max(max_committed_abs, word_advance)
+                continue
+
+            if wsp.has_log_prob and wsp.avg_log_prob < min_lp:
                 rescued_wsp: Optional[WordSpan] = None
                 can_isolate_rescue = (
                     not force_isolated
@@ -1587,7 +1600,13 @@ class VoiceSessionProcessor:
                     and (has_recent_context or window_has_prior_commit or emitted_any or idx > 0)
                 )
                 if can_isolate_rescue:
-                    iso_start = max(self._ring_base_sample, self._last_emitted_end_sample + 160, abs_start - 1600)
+                    prev_emit_guard = (self._last_emitted_word_info[1] + 960) if self._last_emitted_word_info is not None else 0
+                    iso_start = max(
+                        self._ring_base_sample,
+                        prev_emit_guard,
+                        self._last_emitted_end_sample - 960,
+                        abs_start - 2240,
+                    )
                     if next_abs_s is not None and next_abs_s > abs_end + 480:
                         iso_end = min(win_end, max(acoustic_end + 1600, next_abs_s - 160))
                     else:

@@ -1,3 +1,15 @@
+## [2026-12-13] Tin Chuỗi Nối Tiếp Của Mọi Lá Trong 14 Lá (`min_lp -2.75`) & Nới Đệm Gió Đầu Từ Khi Giải Cứu
+- **Triệu chứng & yêu cầu thực tế từ người dùng (`05:14` trên dãy `7698k3542j10Q`)**:
+  - Sau khi chốt `"bài"` (`7`, thuộc bảng từ khóa đang hoạt động), lá `"sáu"` (`6`, `rms=0.1654`) đọc nối ngay sau bị chặn bởi `Mơ hồ ("sáu", lp=-2.18 < -2.00)`. Người dùng yêu cầu: đã vào chuỗi đọc 14 lá thì **bất cứ từ nào thuộc 14 lá nối tiếp ngay phía sau** phải được tin (không đánh `Mơ hồ`), đồng thời giải cứu tách riêng không được cắt cụt âm gió `/s/` ở dòng 1590.
+- **Cách sửa ĐÚNG (`e:\iosapp\voice-worker\voice_engine.py`)**:
+  1. Xác định `in_card_sequence = (emitted_any or has_recent_context) and not in_chatter_cooldown and (len(uncomm_words) <= 1 or uncomm_hit_ratio >= 0.78)`. Khi `in_card_sequence` đúng và âm rõ (`w_pk >= 0.08`, `w_room_snr >= 7.0`), hạ `min_lp` xuống **`-2.75`** cho **mọi từ trong 14 lá** (bỏ giới hạn `-0.95` của `SOLO_CHATTER_PRONE_WORDS` khi đang đọc nối dãy).
+  2. Đưa kiểm tra đuôi vang yếu cùng âm tiết (`is_trailing_echo`: `<= 0.55s` không thung lũng năng lượng và `lp < -1.55`) lên **trước** cổng `min_lp` để ngưỡng `-2.75` không phát ra dư âm `"k" (-1.96)` hay `"không"` lặp.
+  3. Lùi `iso_start` khoảng `60ms` trước `_last_emitted_end_sample` (vẫn sau đỉnh từ trước `last_emitted_mid + 60ms`) để giữ trọn âm gió đầu `/s/, /kh/, /ch/` khi giải cứu tách ngữ cảnh.
+- **Kiểm chứng sau chỉnh sửa cuối**:
+  - `46.m4a`: **`14/14` `K`**, `47.m4a`: **`13/13` `0` (`0` lần `Mơ hồ`)**, `3_gia_48k.wav`: **`7/7` `K` (`0` bị chặn)**.
+  - `bench_v3_fast.py`: `rec_48` & `rec_48+FAN8dB (600Hz)` **16/16 EXACT**, `rec_48 0.75x` **16/16**, `rec_45` **20/20**, `rec_49` `28/30` (`apple_hw`) / `27/30` (`discord`), `26 OOV` **0 FP**, `Continuous Chatter` **0/12**, `20s` phòng+thở/đập **0 FP**, `10s` quạt **0 FP**.
+  - `test_e2e_voice_and_top3.py`: **PASSED 100%**.
+
 ## [2026-12-13] Giải Cứu Tách Ngữ Cảnh Trước Khi Chặn `Mơ hồ` & Nới Cooldown Khi Đọc To Sát Mic
 - **Triệu chứng thực tế từ người dùng (`04:49` trên bản `3b610d1`)**:
   1. Khi đọc nối tiếp qua chữ `"ca"` rồi tới `"không"` (`rms=0.1511`), Zipformer trong cửa sổ còn ngữ cảnh cũ bị kéo tụt `lp` xuống `-2.62` (`< -2.00`). Vì `"ca"` ở ngay trước đã chốt (`emitted_any=True`), nhánh fallback `force_isolated=True` cuối `_decode_and_commit` (`and not emitted_any`) không chạy → `"không"` bị chặn `Mơ hồ` và bị `_committed_until_sample` nuốt mất.
