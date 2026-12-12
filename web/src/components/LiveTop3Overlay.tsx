@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
-import { Trophy, Mic, MicOff, Delete, RotateCcw, X, ChevronDown, ChevronUp } from 'lucide-react';
+import { Mic, MicOff, Delete, RotateCcw, X, ChevronDown, ChevronUp } from 'lucide-react';
 import { LiveRoundResultPayload, VoiceMicStatusPayload } from '../types';
 
 interface LiveTop3OverlayProps {
@@ -37,27 +37,55 @@ function formatDenoiserLabel(status: VoiceMicStatusPayload | null): string {
   return 'Server Voice AI';
 }
 
-const RANK_STYLES: Record<number, { medal: string; border: string; bg: string; badge: string; text: string }> = {
+function cleanResultTitle(raw?: string): string {
+  if (!raw) return '—';
+  const cleaned = raw
+    .replace(/[🏆⭐🎉👑⚡⚠️⚠💀✅🌟🥇🥈🥉•]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned || '—';
+}
+
+const CardChip: React.FC<{ card: string; size?: 'md' | 'lg' }> = ({ card, size = 'md' }) => {
+  const raw = String(card || '').trim();
+  const isHidden = raw === '0' || raw === '__hidden__';
+  const isRed = raw.includes('♥') || raw.includes('♦');
+  const sizeCls =
+    size === 'lg'
+      ? 'min-w-[30px] h-7 px-2 text-sm font-black'
+      : 'min-w-[26px] h-6.5 px-1.5 text-[13px] font-black';
+  const colorCls = isHidden
+    ? 'bg-sky-400 text-slate-950 border-sky-200'
+    : isRed
+    ? 'bg-white text-red-600 border-red-300'
+    : 'bg-white text-slate-950 border-white';
+  return (
+    <span
+      className={`inline-flex items-center justify-center rounded-md border shadow-sm leading-none tracking-tight ${sizeCls} ${colorCls}`}
+    >
+      {isHidden ? '0' : raw}
+    </span>
+  );
+};
+
+const RANK_STYLES: Record<number, { border: string; bg: string; badge: string; text: string }> = {
   1: {
-    medal: '🥇',
-    border: 'border-amber-400/80 shadow-[0_0_16px_rgba(251,191,36,0.28)]',
-    bg: 'bg-gradient-to-r from-amber-500/25 via-yellow-500/15 to-slate-900/95',
+    border: 'border-amber-400 shadow-[0_0_12px_rgba(251,191,36,0.32)]',
+    bg: 'bg-slate-950/95',
     badge: 'bg-amber-400 text-slate-950',
     text: 'text-amber-300'
   },
   2: {
-    medal: '🥈',
-    border: 'border-slate-300/60',
-    bg: 'bg-gradient-to-r from-slate-400/20 via-slate-600/15 to-slate-900/95',
-    badge: 'bg-slate-200 text-slate-950',
-    text: 'text-slate-100'
+    border: 'border-cyan-400/90',
+    bg: 'bg-slate-950/95',
+    badge: 'bg-cyan-400 text-slate-950',
+    text: 'text-cyan-300'
   },
   3: {
-    medal: '🥉',
-    border: 'border-orange-400/60',
-    bg: 'bg-gradient-to-r from-orange-500/20 via-amber-700/15 to-slate-900/95',
-    badge: 'bg-orange-400 text-slate-950',
-    text: 'text-orange-200'
+    border: 'border-emerald-400/90',
+    bg: 'bg-slate-950/95',
+    badge: 'bg-emerald-400 text-slate-950',
+    text: 'text-emerald-300'
   }
 };
 
@@ -99,31 +127,23 @@ export const LiveTop3Overlay: React.FC<LiveTop3OverlayProps> = ({
         onTouchStart={(e) => e.stopPropagation()}
         style={{
           position: 'absolute',
-          top: '56px',
-          right: '14px',
+          top: '54px',
+          right: '12px',
           zIndex: 99999990,
-          maxWidth: '330px',
-          width: 'calc(100vw - 28px)'
+          minWidth: '235px',
+          maxWidth: '295px'
         }}
-        className="backdrop-blur-md bg-slate-950/90 border border-amber-400/60 rounded-2xl shadow-2xl overflow-hidden text-white select-none"
+        className="backdrop-blur-md bg-slate-950/92 border border-white/20 rounded-xl shadow-2xl overflow-hidden text-white select-none"
       >
-        <div className="flex items-center justify-between px-3 py-2 bg-gradient-to-r from-amber-500/25 via-indigo-900/60 to-slate-900/90 border-b border-white/10">
-          <div className="flex items-center gap-1.5 min-w-0">
-            <Trophy className="w-4 h-4 text-amber-400 flex-shrink-0" />
-            <span className="text-xs font-black tracking-wide text-amber-300 truncate">
-              TOP 3 NHÀ CAO NHẤT
-            </span>
-            {roundResult.gameType && (
-              <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/10 text-slate-200 font-semibold truncate">
-                {roundResult.gameType}
-              </span>
-            )}
-          </div>
+        <div className="flex items-center justify-between px-2.5 py-1.5 bg-slate-900/95 border-b border-white/15">
+          <span className="text-xs font-black tracking-wider text-amber-300">
+            TOP 3
+          </span>
           <div className="flex items-center gap-1 flex-shrink-0">
             <button
               type="button"
               onClick={() => setIsCollapsed((v) => !v)}
-              className="w-6 h-6 rounded-md bg-slate-800/80 hover:bg-slate-700 flex items-center justify-center text-slate-300"
+              className="w-5 h-5 rounded bg-slate-800 hover:bg-slate-700 flex items-center justify-center text-slate-200"
               title={isCollapsed ? 'Mở rộng Top 3' : 'Thu gọn Top 3'}
             >
               {isCollapsed ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronUp className="w-3.5 h-3.5" />}
@@ -131,7 +151,7 @@ export const LiveTop3Overlay: React.FC<LiveTop3OverlayProps> = ({
             <button
               type="button"
               onClick={() => setDismissedTs(roundResult.timestamp)}
-              className="w-6 h-6 rounded-md bg-slate-800/80 hover:bg-red-600 flex items-center justify-center text-slate-300 hover:text-white"
+              className="w-5 h-5 rounded bg-slate-800 hover:bg-red-600 flex items-center justify-center text-slate-200 hover:text-white"
               title="Ẩn bảng Top 3 ván này"
             >
               <X className="w-3.5 h-3.5" />
@@ -140,40 +160,30 @@ export const LiveTop3Overlay: React.FC<LiveTop3OverlayProps> = ({
         </div>
 
         {!isCollapsed && (
-          <div className="p-2 space-y-1.5">
+          <div className="p-1.5 space-y-1.5">
             {top3.map((player, idx) => {
               const rankNum = idx + 1;
               const style = RANK_STYLES[rankNum] || RANK_STYLES[3];
               return (
                 <div
                   key={`${player.name}-${idx}`}
-                  className={`rounded-xl border px-2.5 py-1.5 flex items-center justify-between gap-2 ${style.bg} ${style.border}`}
+                  className={`rounded-lg border-2 px-2.5 py-1.5 flex items-center justify-between gap-2.5 ${style.bg} ${style.border}`}
                 >
-                  <div className="flex items-center gap-2 min-w-0">
-                    <span className="text-base leading-none flex-shrink-0">{style.medal}</span>
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5">
-                        <span className={`text-[10px] font-black px-1.5 py-0.2 rounded ${style.badge}`}>
-                          #{player.rank || rankNum}
-                        </span>
-                        <span className="text-xs font-black text-white truncate">{player.name}</span>
-                      </div>
-                      {player.resultTitle && (
-                        <div className={`text-[11px] font-bold truncate ${style.text}`}>
-                          {player.resultTitle}
-                        </div>
-                      )}
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <span className={`text-[11px] font-black px-1.5 py-0.5 rounded leading-none ${style.badge}`}>
+                        #{player.rank || rankNum}
+                      </span>
+                      <span className="text-sm font-black text-white truncate">{player.name}</span>
+                    </div>
+                    <div className={`text-sm font-black leading-tight mt-0.5 truncate ${style.text}`}>
+                      {cleanResultTitle(player.resultTitle)}
                     </div>
                   </div>
                   {player.cards && player.cards.length > 0 && (
-                    <div className="flex items-center gap-0.5 flex-wrap justify-end max-w-[115px]">
+                    <div className="flex items-center gap-1 flex-wrap justify-end flex-shrink-0 max-w-[138px]">
                       {player.cards.slice(0, 6).map((c, ci) => (
-                        <span
-                          key={ci}
-                          className="text-[10px] font-black px-1 py-0.5 rounded bg-black/55 border border-white/20 text-white"
-                        >
-                          {c}
-                        </span>
+                        <CardChip key={ci} card={c} size="md" />
                       ))}
                     </div>
                   )}
@@ -286,31 +296,18 @@ export const LiveTop3Overlay: React.FC<LiveTop3OverlayProps> = ({
         )}
       </div>
 
-      {/* Hàng 2: TOP 3 NHÀ CAO NHẤT (tự hiện ngay khi App Nhập tính xong kết quả) */}
+      {/* Hàng 2: TOP 3 (tự hiện ngay khi App Nhập tính xong kết quả) */}
       {roundResult && top3.length > 0 && (
-        <div className="pt-1 border-t border-white/10 space-y-2">
+        <div className="pt-1.5 border-t border-white/10 space-y-1.5">
           <div className="flex items-center justify-between">
-            <div className="flex items-center gap-1.5">
-              <Trophy className="w-4 h-4 text-amber-400" />
-              <span className="text-xs font-black tracking-wide text-amber-300">
-                TOP 3 NHÀ CAO NHẤT
-              </span>
-              {roundResult.gameType && (
-                <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-200 border border-indigo-400/30 font-bold">
-                  {roundResult.gameType}
-                </span>
-              )}
-              {roundResult.showdownSummary && (
-                <span className="hidden sm:inline text-[11px] text-slate-300 font-semibold truncate max-w-[360px]">
-                  • {roundResult.showdownSummary}
-                </span>
-              )}
-            </div>
+            <span className="text-xs font-black tracking-wider text-amber-300">
+              TOP 3
+            </span>
             {onClearResult && (
               <button
                 type="button"
                 onClick={onClearResult}
-                className="text-[10px] px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300"
+                className="text-[11px] px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold"
               >
                 Ẩn KQ
               </button>
@@ -324,36 +321,29 @@ export const LiveTop3Overlay: React.FC<LiveTop3OverlayProps> = ({
               return (
                 <div
                   key={`${player.name}-${idx}`}
-                  className={`rounded-xl border p-2.5 flex flex-col justify-between gap-1.5 ${style.bg} ${style.border}`}
+                  className={`rounded-xl border-2 px-3 py-2 flex items-center justify-between gap-2 ${style.bg} ${style.border}`}
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <span className="text-lg leading-none">{style.medal}</span>
-                      <span className={`text-[10px] font-black px-1.5 py-0.5 rounded ${style.badge}`}>
-                        TOP {player.rank || rankNum}
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <span className={`text-xs font-black px-1.5 py-0.5 rounded leading-none ${style.badge}`}>
+                        #{player.rank || rankNum}
                       </span>
-                      <span className="text-sm font-black text-white truncate">{player.name}</span>
+                      <span className="text-sm sm:text-base font-black text-white truncate">{player.name}</span>
+                      {player.isLung && (
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-red-600 text-white font-black">
+                          LỦNG
+                        </span>
+                      )}
                     </div>
-                    {player.isLung && (
-                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-red-600/80 text-white font-bold">
-                        LỦNG
-                      </span>
-                    )}
-                  </div>
-
-                  <div className={`text-xs font-extrabold ${style.text}`}>
-                    {player.resultTitle || '—'}
+                    <div className={`text-sm sm:text-base font-black mt-0.5 truncate ${style.text}`}>
+                      {cleanResultTitle(player.resultTitle)}
+                    </div>
                   </div>
 
                   {player.cards && player.cards.length > 0 && (
-                    <div className="flex items-center gap-1 flex-wrap">
+                    <div className="flex items-center gap-1 flex-wrap justify-end flex-shrink-0">
                       {player.cards.map((c, ci) => (
-                        <span
-                          key={ci}
-                          className="text-[11px] font-black px-1.5 py-0.5 rounded-md bg-black/55 border border-white/20 text-white"
-                        >
-                          {c}
-                        </span>
+                        <CardChip key={ci} card={c} size="lg" />
                       ))}
                     </div>
                   )}

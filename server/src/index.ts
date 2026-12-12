@@ -923,9 +923,15 @@ io.on('connection', (socket) => {
     const action = data.action || 'ADD';
     const prevCards = roomLiveCards.get(targetRoomId) || [];
     if (action === 'ADD' && data.cardValue) {
+      const nowMs = Date.now();
+      const prevEmit = (socket as any)._lastAppAdd as { val: string; ts: number } | undefined;
+      if ((data.source || 'WEB') === 'APP' && prevEmit && prevEmit.val === String(data.cardValue) && nowMs - prevEmit.ts < 45) {
+        return;
+      }
+      (socket as any)._lastAppAdd = { val: String(data.cardValue), ts: nowMs };
       const val = data.cardValue === '__hidden__' ? '0' : String(data.cardValue);
       roomLiveCards.set(targetRoomId, [...prevCards, val].slice(-120));
-      roomLiveCardsUpdatedAt.set(targetRoomId, Date.now());
+      roomLiveCardsUpdatedAt.set(targetRoomId, nowMs);
     } else if (action === 'DELETE') {
       roomLiveCards.set(targetRoomId, prevCards.slice(0, -1));
       roomLiveCardsUpdatedAt.set(targetRoomId, Date.now());

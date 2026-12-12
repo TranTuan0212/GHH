@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { Socket } from 'socket.io-client';
-import { Delete, X, Move, RotateCcw, Check, Sparkles, Trophy } from 'lucide-react';
+import { Delete, X, Move, RotateCcw, Check, Sparkles } from 'lucide-react';
 import { LiveRoundResultPayload, VoiceMicStatusPayload } from '../types';
 
 interface LiveFloatingKeypadProps {
@@ -526,29 +526,28 @@ export const LiveFloatingKeypad: React.FC<LiveFloatingKeypadProps> = ({
             )}
           </div>
 
-          {/* Tóm tắt nhanh Top 3 nhà cao nhất ngay dưới lưới số khi có kết quả */}
+          {/* Tóm tắt nhanh Top 3 ngay dưới lưới số khi có kết quả */}
           {roundResult && roundResult.topPlayers && roundResult.topPlayers.length > 0 && (
-            <div className="mt-auto pt-1 border-t border-amber-400/30 space-y-1 flex-shrink-0">
-              <div className="flex items-center gap-1 text-[10px] font-black text-amber-300">
-                <Trophy className="w-3 h-3 text-amber-400" />
-                <span>TOP 3 CAO NHẤT</span>
-              </div>
+            <div className="mt-auto pt-1 border-t border-white/15 space-y-1 flex-shrink-0">
+              <div className="text-[10px] font-black tracking-wider text-amber-300">TOP 3</div>
               <div className="grid grid-cols-3 gap-1">
                 {roundResult.topPlayers.slice(0, 3).map((p, idx) => (
                   <div
                     key={`${p.name}-${idx}`}
-                    className={`rounded-md px-1.5 py-1 border text-center ${
+                    className={`rounded-md px-1.5 py-1 border-2 text-center bg-slate-950/95 ${
                       idx === 0
-                        ? 'bg-amber-500/25 border-amber-400/70 text-amber-200'
+                        ? 'border-amber-400 text-amber-300'
                         : idx === 1
-                        ? 'bg-slate-400/20 border-slate-300/50 text-slate-100'
-                        : 'bg-orange-500/20 border-orange-400/50 text-orange-200'
+                        ? 'border-cyan-400/90 text-cyan-300'
+                        : 'border-emerald-400/90 text-emerald-300'
                     }`}
                   >
-                    <div className="text-[10px] font-black truncate">
-                      {idx === 0 ? '🥇' : idx === 1 ? '🥈' : '🥉'} {p.name}
+                    <div className="text-[11px] font-black text-white truncate">
+                      #{p.rank || idx + 1} {p.name}
                     </div>
-                    <div className="text-[9px] font-bold truncate opacity-90">{p.resultTitle}</div>
+                    <div className="text-[11px] font-black truncate">
+                      {String(p.resultTitle || '—').replace(/[🏆⭐🎉👑⚡⚠️⚠💀✅🌟🥇🥈🥉•]/g, ' ').replace(/\s+/g, ' ').trim()}
+                    </div>
                   </div>
                 ))}
               </div>

@@ -1,3 +1,33 @@
+## [2026-12-13] Vá Cắt Âm Đầu, Nuốt Từ Cách Nhịp, Lọt Câu Nói Chuyện, Chống Trùng 2 Mic & Làm Gọn Rõ Bảng Top 3 Web
+- **Triệu chứng thực tế từ người dùng**:
+  1. Hay bị cắt âm mấy chữ cái đầu làm mất luôn chữ hoàn chỉnh.
+  2. Đọc nhanh hoặc nhịp đều ~1s dễ bị rớt số (`47_khong`, `41_tam`, `"năm năm"` trong `rec_49`) hoặc dup lá.
+  3. Nói chuyện bình thường không liên quan tới lá bài vẫn có lúc nhảy lá.
+  4. Tắt `"Dùng server1 xử lý giọng nói"` bị hiển thị dup lá; có 2 máy/tab mở dễ dup; đồng thời VPS chưa nhận bản `v3` do chạy `.venv/bin/python server.py` trực tiếp (không có `docker`).
+  5. Bảng **TOP 3** nổi trên Web cần thu ngắn gọn hơn, bỏ icon dư thừa (cúp/huy chương/sao), phóng to & làm nổi bật chữ và các chip lá bài.
+- **Nguyên nhân gốc đã chứng minh**:
+  1. **Cắt âm đầu**: Pre-roll VAD `120ms` trong [voice_engine.py](file:///e:/iosapp/voice-worker/voice_engine.py) chỉ phủ trung vị **`52ms`** trước đầu âm thật (`p90 = 22ms`, có ca trễ `16ms` sau đầu âm khi bật Discord 16k), cắt mất phụ âm bật/xát nhẹ đầu từ (`/h/, /k/, /t/, /ch/, /kh/, /s/`).
+  2. **Rớt từ khi đọc nhịp ~0.4–1.4s (`47_khong` 9/25, `41_tam` 7/16)**: `has_recent_context` giữ 1.4s ngữ cảnh cũ trước câu mới; khi giữa 2 từ có khoảng lặng ngắn, Zipformer ghim từ cũ tại `0.0` và nén từ mới vào `[0.06s, lp=-6.72]` khiến toàn bộ nhánh stream & final bỏ qua sạch (và không có bước giải cứu độc lập).
+  3. **Rớt chữ lặp nhanh (`"năm năm"` trong `rec_49`)**: `_has_energy_valley_between` chặn mọi cặp cùng lá `< 340ms` dù chính Zipformer đã tách ra 2 token rõ ràng trong cùng cửa sổ giải mã.
+  4. **Lọt câu nói chuyện**: Bộ lọc tỷ lệ `< 60%` tính gộp cả các lá đã chốt từ trước vào mẫu số (đủ 3 lá trước thì `"năm bảy hai đứa nó"` đạt `3/5 = 60%` và lọt!), và lúc bắt đầu nói câu thường `"một chút nữa..."`, nhánh stream chốt khi mới có 1 từ.
+  5. **Dup khi tắt `"Dùng Server1 xử lý giọng nói"` (`GameViewModel.swift`)**: `executePlaceVoiceCard` gọi `onCardTapped`/`onRankTapped`/`onHiddenCardTapped` (vốn đã gọi `syncSingleCardToWeb`) rồi gọi tiếp `LiveRemoteSocketService.shared.sendRemoteCard(..., "ADD")` lần thứ 2 -> mỗi 1 lá giọng nói Offline bắn lên Web 2 lần liên tiếp.
+- **Cách sửa ĐÚNG**:
+  1. `e:\iosapp\voice-worker\voice_engine.py`:
+     - Tăng pre-roll VAD từ `120ms → 240ms` (`3840` mẫu — đo thực tế phủ trung vị `172–212ms` trước đầu âm), giới hạn cắt sớm trong `_find_word_acoustic_end` (`i - 2`) trước đầu âm kế tiếp.
+     - Thêm **giải cứu độc lập một lần (`force_isolated=True`)** ở `is_final_pause` nếu ngữ cảnh cũ khiến lượt đọc mới `emitted_any == False` dù vẫn có âm lượng thật (`47_khong`: `9 → 12`, `41_tam`: `7 → 14`).
+     - Bộ lọc hội thoại tính riêng trên các từ **chưa chốt** (`uncomm_words >= 65%`), chặn lá kề sát từ OOV (`<= 0.48s`), giữ chưa stream từ đầu độc lập khi người nói vẫn đang tiếp tục câu liên tục (`quiet_chunks == 0` & `!has_recent_context`), siết từ dễ nói chuyện đứng riêng (`SOLO_CHATTER_PRONE_WORDS`: `dạ, bỏ, tư, lăm`), và tăng cooldown hội thoại lên `1.0s` (`-0.95`).
+     - Cho phép cặp từ lặp nhanh khi `dec.words` thực sự có 2 token phân biệt cạnh nhau (`<= 0.30s`).
+  2. `e:\iosapp\server\src\services\voiceRelayService.ts` & `e:\iosapp\server\src\index.ts`:
+     - Một phòng chỉ giữ tối đa **1 Mic hoạt động** (mic mới vào ngắt mic cũ `4009`), chống trùng cùng lá giữa 2 `voiceSessionId` khác nhau trong `650ms`, và chặn `APP ADD` trùng hệt trên cùng 1 socket trong `< 45ms`.
+  3. `e:\iosapp\web\src\components\LiveTop3Overlay.tsx` & `LiveFloatingKeypad.tsx`:
+     - Thu gọn chiều rộng bảng nổi (`235–295px`), rút tiêu đề thành `TOP 3`, bỏ cúp `🏆`/huy chương `🥇🥈🥉`/sao `⭐`/emoji trang trí, tăng cỡ chữ kết quả (`text-sm`/`text-base font-black`), viền màu `#1 Vàng / #2 Xanh ngọc / #3 Xanh lá` nổi bật, và hiển thị từng lá bài dạng chip nền trắng chữ đen/đỏ sắc nét.
+- **KHÔNG ĐƯỢC làm lại**:
+  - Không hạ `has_recent_context` xuống `0.28s` cho mọi trường hợp (làm `rec_48` rớt `J` #1 và `rec_49` tụt `22/30`), phải giữ `1.5s` kèm fallback `force_isolated=True` khi `is_final_pause` trượt.
+  - Không gộp `"k"/"c"/"j"` vào `SOLO_CHATTER_PRONE_WORDS` `-0.95` (gây rớt `"k"` thật trong `2_ca_48k.wav`).
+- **Kiểm chứng**:
+  - `bench_voice_worker.py` + `bench_v3_fast.py` + `test_e2e_voice_and_top3.py`: `rec_48` **16/16 EXACT** (Discord & AppleHW), `rec_48+FAN 8dB (600Hz)` **16/16 EXACT**, `rec_48 0.75x` **16/16 EXACT**, `rec_45` **20/20** (`0` dup), `rec_49` `27/30` (Discord) & `28/30` (AppleHW), `26 OOV` **0 FP**, `12` câu hội thoại liên tục mở bằng từ bài **0/12 Discord & 0/12 AppleHW** (`10/12 → 0/12`), `10s` quạt/`10s` im lặng/`20s` thở+đập bài **0 FP**, E2E WebSocket **PASS 100%**.
+  - `server` (`tsc`) & `web` (`tsc && vite build`): **PASS 0 lỗi**.
+
 ## [2026-12-13] Triệt Lỗi Nhảy Chữ Thừa & Nhảy Đúp Trên Cả Discord 16k Lẫn Mic Apple (`rolling-progressive-v3`)
 - **Triệu chứng thực tế từ người dùng**: *"Sao nhiều lúc nó nhảy thêm chữ vào dù không hề phát âm chữ đó — thử cả Discord 16k và Mic Apple đều bị nhảy chữ thừa"*.
 - **Nguyên nhân gốc đã chứng minh bằng truy vết thực nghiệm trên chính file ghi âm của người dùng**:

@@ -125,6 +125,7 @@ export function attachVoiceWebSocketRelay(
 ) {
   const wssVoice = new WebSocketServer({ noServer: true });
   const activeMicSocketsByRoom = new Map<string, Set<WsWebSocket>>();
+  const lastRelayCardByRoom = new Map<string, { cardValue: string; voiceSessionId: string; ts: number }>();
 
   const handleUpgrade = (request: http.IncomingMessage, socket: any, head: Buffer): boolean => {
     const pathname = request.url?.split('?')[0] || '';
@@ -174,7 +175,24 @@ export function attachVoiceWebSocketRelay(
       if (!activeMicSocketsByRoom.has(targetRoomId)) {
         activeMicSocketsByRoom.set(targetRoomId, new Set());
       }
-      activeMicSocketsByRoom.get(targetRoomId)!.add(clientWs);
+      const existingSet = activeMicSocketsByRoom.get(targetRoomId)!;
+      // Chỉ giữ 1 Mic hoạt động trên mỗi phòng để tránh 2 iPhone cùng đọc hoặc dội giọng làm dup lá trên Web
+      for (const oldWs of Array.from(existingSet)) {
+        existingSet.delete(oldWs);
+        try {
+          if (oldWs.readyState === WsWebSocket.OPEN) {
+            oldWs.send(
+              JSON.stringify({
+                type: 'error',
+                code: 'MIC_REPLACED',
+                message: 'Đã có Mic khác kết nối vào phòng này.'
+              })
+            );
+            oldWs.close(4009, 'Replaced by newer mic in room');
+          }
+        } catch {}
+      }
+      existingSet.add(clientWs);
     }
 
     // Connect upstream to local Python Voice AI Worker
@@ -249,17 +267,27 @@ export function attachVoiceWebSocketRelay(
         hooks.onMicStatusChanged(lastMicStatus);
         io.to(`room_${targetRoomId}`).emit('voice_mic_status', lastMicStatus);
       } else if (ev.type === 'card' && ev.cardValue) {
+        const nowTs = ev.timestamp || Date.now();
+        const cardVal = String(ev.cardValue);
+        const sid = String(ev.voiceSessionId || '');
+        const prevRelay = lastRelayCardByRoom.get(targetRoomId);
+        // Chặn trùng lá tức thì giữa 2 phiên mic khác nhau (không bao giờ chặn 2 lá đọc liên tiếp trong cùng 1 phiên mic)
+        if (prevRelay && prevRelay.voiceSessionId !== sid && prevRelay.cardValue === cardVal && nowTs - prevRelay.ts < 650) {
+          return;
+        }
+        lastRelayCardByRoom.set(targetRoomId, { cardValue: cardVal, voiceSessionId: sid, ts: nowTs });
+
         const cardEvent: ServerVoiceCardEvent = {
           roomId: targetRoomId,
-          voiceSessionId: ev.voiceSessionId,
-          cardValue: String(ev.cardValue),
+          voiceSessionId: sid,
+          cardValue: cardVal,
           display: ev.display,
           rawWord: ev.rawWord,
           confidence: ev.confidence,
           sourceTag: ev.sourceTag,
           latencyMs: ev.latencyMs,
           seq: ev.seq,
-          timestamp: ev.timestamp || Date.now()
+          timestamp: nowTs
         };
         hooks.onCardRecognized(cardEvent);
         // Broadcast to BOTH App Nhập (iOS) AND Web (server1) in this room!

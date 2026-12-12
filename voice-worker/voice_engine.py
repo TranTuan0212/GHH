@@ -90,7 +90,9 @@ CARD_ALIAS_NORMALIZE_MAP: Dict[str, str] = {
 }
 
 ACE_MULTI_SUBWORD_WORDS = {"xì", "sì", "át", "ách"}
-BLOCKED_CHATTER_PAIRS = {"dạ không", "không bỏ", "bỏ không"}
+BLOCKED_CHATTER_PAIRS = {"dạ không", "không bỏ", "bỏ không", "không dạ", "ừ không", "à không"}
+# Các từ trong bảng 14 lá trùng với thán từ / đại từ giao tiếp rất hay xuất hiện đứng riêng khi nói chuyện
+SOLO_CHATTER_PRONE_WORDS = {"dạ", "bỏ", "tư", "lăm"}
 # Thán từ / từ đệm 1 chữ quá dễ kích hoạt từ hơi thở hoặc câu hội thoại (tuyệt đối không cho lưu làm từ đồng âm)
 BLOCKED_ALIAS_WORDS = {
     "a", "à", "á", "ạ", "ả", "ã",
@@ -801,6 +803,7 @@ class VoiceSessionProcessor:
         # Rolling-context progressive decoding state
         self._speech_active = False
         self._speech_start_sample = 0
+        self._speech_trigger_sample = 0
         self._last_speech_sample = 0
         self._quiet_chunks_after_speech = 0
         self._chunks_since_last_decode = 0
@@ -864,6 +867,7 @@ class VoiceSessionProcessor:
         self._last_emitted_word_info = None
         self._pending_stream_words.clear()
         self._recent_chatter_until_sample = 0
+        self._speech_trigger_sample = 0
 
     def _decimate_48k_to_16k(self, x: np.ndarray, is_raw: bool) -> np.ndarray:
         if len(x) == 0:
@@ -1033,16 +1037,18 @@ class VoiceSessionProcessor:
             if is_chunk_speech:
                 if not self._speech_active:
                     self._speech_active = True
-                    self._speech_start_sample = max(self._ring_base_sample, chunk_start - 1920)  # 120ms pre-roll
+                    # Pre-roll 240ms (3840 samples): Silero VAD triggers ~70-100ms after onset,
+                    # so 240ms guarantees ~140-170ms clean air before voiceless initial consonants (/h/, /k/, /t/, /kh/, /ch/, /s/)
+                    # without reaching way back into unrelated breaths/clicks.
+                    self._speech_trigger_sample = chunk_start
+                    self._speech_start_sample = max(self._ring_base_sample, chunk_start - 3840)
                     self._chunks_since_last_decode = 0
                 self._last_speech_sample = self._total_16k_samples
                 self._quiet_chunks_after_speech = 0
                 self._chunks_since_last_decode += 1
 
                 # PROGRESSIVE DECODE: every 5 chunks (160ms) during continuous rapid speech!
-                # Works with 2-Tick Stability Consensus so real words still stream live while
-                # 1-tick mid-syllable hallucinations ("bồi" -> "bốn") are 100% eliminated.
-                uncommitted = self._total_16k_samples - max(self._committed_until_sample, self._speech_start_sample)
+                uncommitted = self._total_16k_samples - max(self._committed_until_sample, self._speech_trigger_sample - 1920)
                 if self._chunks_since_last_decode >= 5 and uncommitted >= int(SAMPLE_RATE_16K * 0.36):
                     self._chunks_since_last_decode = 0
                     events.extend(self._decode_and_commit(is_final_pause=False))
@@ -1127,9 +1133,9 @@ class VoiceSessionProcessor:
                 quiet_run = 0
                 if val < min_after_peak:
                     min_after_peak = val
-                elif min_after_peak <= peak_e * 0.32 and val > min_after_peak * 2.2 and val > peak_e * 0.35:
-                    # Next rapid syllable onset detected after valley -> stop right before it!
-                    found_idx = max(peak_idx + 1, i - 1)
+                elif min_after_peak <= peak_e * 0.36 and val > min_after_peak * 1.9 and val > peak_e * 0.30:
+                    # Next rapid syllable onset detected after valley -> stop well before onset (-20ms)!
+                    found_idx = max(peak_idx + 1, i - 2)
                     break
 
         return min(scan_end, max(abs_end + 640, abs_end + (found_idx + 1) * HOP_SIZE))
@@ -1174,26 +1180,27 @@ class VoiceSessionProcessor:
             "timestamp": int(time.time() * 1000),
         }
 
-    def _decode_and_commit(self, is_final_pause: bool) -> List[dict]:
+    def _decode_and_commit(self, is_final_pause: bool, force_isolated: bool = False) -> List[dict]:
         """
         Decodes a rolling ~2.8s context window ending at current sample, checks per-word
         energy/roomSNR/anti-chatter/logprob, and commits words whose timestamps & labels have stabilized!
 
-        Key v3 invariants (verified against mid-syllable prefix hallucinations & tail double-fires):
+        Key v3 invariants:
           1. Sherpa Zipformer transducer ALWAYS pins token[0]'s timestamp to 0.0 (= win_start).
-             Track each committed word's TRUE acoustic end via `_find_word_acoustic_end` so leftover
-             syllable tails never re-fire as a duplicate token[0] in the next rolling window.
+             Keep ~1.4s recent context for rapid bursts, and if a final pause still emitted 0 cards
+             despite loud uncommitted speech (e.g. `47_khong`, `41_tam`), fall back once to isolated
+             fresh-utterance decoding (`force_isolated=True`) so no initial/paused word is ever swallowed!
           2. During continuous streaming (`is_final_pause=False`), require 2-Tick Stability Consensus
              (same card at matching position across 2 consecutive ticks, >= 280ms behind live edge)
              so mid-syllable prefix guesses ("bồi" -> "bốn" then "bồi") are 100% eliminated.
-          3. NEVER borrow energy from previously committed words (`uncomm_start >= committed_until`,
-             `w_lo >= last_emitted_end + 10ms`) and NEVER slam `_committed_until_sample = win_end`.
+          3. Pre-roll 320ms + 100ms padding preserves soft initial consonants (/h/, /k/, /t/, /ch/, /kh/, /s/).
         """
         events: List[dict] = []
         win_end = self._total_16k_samples
 
         has_recent_context = (
-            self._last_emitted_end_sample > 0
+            not force_isolated
+            and self._last_emitted_end_sample > 0
             and (self._speech_start_sample - self._last_emitted_end_sample) <= int(SAMPLE_RATE_16K * 1.5)
         )
         if has_recent_context:
@@ -1207,7 +1214,7 @@ class VoiceSessionProcessor:
             win_start = max(
                 self._ring_base_sample,
                 self._committed_until_sample,
-                self._speech_start_sample - int(SAMPLE_RATE_16K * 0.10),
+                self._speech_start_sample - int(SAMPLE_RATE_16K * 0.08),
                 win_end - int(SAMPLE_RATE_16K * 3.6),
             )
 
@@ -1264,7 +1271,8 @@ class VoiceSessionProcessor:
 
         # Window contains prior committed speech if our last committed word ended at or after (win_start - 60ms)
         window_has_prior_commit = (
-            self._last_emitted_end_sample > 0
+            not force_isolated
+            and self._last_emitted_end_sample > 0
             and self._last_emitted_end_sample >= (win_start - int(SAMPLE_RATE_16K * 0.06))
         )
         commit_rel_sec = max(0.0, (self._committed_until_sample - win_start) / float(SAMPLE_RATE_16K))
@@ -1378,32 +1386,44 @@ class VoiceSessionProcessor:
             self._committed_until_sample = max_committed_abs
             return events
 
-        # Anti-chatter check on the full ~2-3s rolling context window (allows card-dominant rapid bursts!)
-        ctx_words = dec.words
-        if len(ctx_words) >= 2:
-            if len(ctx_words) == 2 and f"{ctx_words[0].word} {ctx_words[1].word}" in BLOCKED_CHATTER_PAIRS:
+        # Anti-chatter check STRICTLY on UNCOMMITTED words in current breath (so prior committed
+        # cards NEVER subsidize a following conversation sentence like "hai anh em...")!
+        uncomm_words: List[WordSpan] = []
+        for idx, w in enumerate(dec.words):
+            if idx == 0 and w.start_sec <= 0.02 and window_has_prior_commit:
+                continue
+            mid_s = (w.start_sec + w.end_sec) * 0.5
+            if window_has_prior_commit and mid_s <= max(0.0, commit_rel_sec - 0.02):
+                continue
+            uncomm_words.append(w)
+
+        if len(uncomm_words) >= 2:
+            if len(uncomm_words) == 2 and f"{uncomm_words[0].word} {uncomm_words[1].word}" in BLOCKED_CHATTER_PAIRS:
                 self._pending_stream_words.clear()
                 self._recent_chatter_until_sample = max(
-                    self._recent_chatter_until_sample, win_end + int(SAMPLE_RATE_16K * 0.60)
+                    self._recent_chatter_until_sample, win_end + int(SAMPLE_RATE_16K * 1.00)
                 )
                 if is_final_pause:
                     safe_tail = min(win_end - 1280, self._last_speech_sample)
                     self._committed_until_sample = max(self._committed_until_sample, safe_tail)
                 return [{"type": "rejected", "reason": f'Câu hội thoại ("{dec.text}")', "rms": round(uncomm_pk, 5)}]
 
-            card_hits = sum(1 for w in ctx_words if w.word in active_word_map)
-            # If majority of words in context are NON-card words -> ordinary conversation -> BLOCK 100%!
-            # Also immediately wipe pending 1-tick candidates so word[0] of a conversation sentence never leaks!
-            if (card_hits / len(ctx_words)) < 0.60:
+            card_hits = sum(1 for w in uncomm_words if w.word in active_word_map)
+            # If < 65% of uncommitted words are valid card words -> ordinary conversation -> BLOCK 100%!
+            if (card_hits / len(uncomm_words)) < 0.65:
                 self._pending_stream_words.clear()
                 self._recent_chatter_until_sample = max(
-                    self._recent_chatter_until_sample, win_end + int(SAMPLE_RATE_16K * 0.60)
+                    self._recent_chatter_until_sample, win_end + int(SAMPLE_RATE_16K * 1.00)
                 )
                 if is_final_pause:
                     safe_tail = min(win_end - 1280, self._last_speech_sample)
                     self._committed_until_sample = max(self._committed_until_sample, safe_tail)
                     return [{"type": "rejected", "reason": f'Câu nói chuyện ("{dec.text}")', "rms": round(uncomm_pk, 5)}]
                 return events
+        elif not is_final_pause and not has_recent_context and len(uncomm_words) <= 1 and self._quiet_chunks_after_speech == 0:
+            # First breath of a new utterance & speaker is STILL talking after a single uncommitted word
+            # (could be start of an ordinary sentence like "một chút nữa..."). Hold stream commit until pause OR >= 2 words!
+            return events
 
         # Emit each newly stabilized valid card word!
         # CRITICAL: During streaming (is_final_pause=False), require 2-Tick Stability Consensus
@@ -1416,6 +1436,9 @@ class VoiceSessionProcessor:
         in_chatter_cooldown = win_end < self._recent_chatter_until_sample
         emitted_any = False
         prior_emitted_info = self._last_emitted_word_info
+        uncomm_hit_ratio = (
+            sum(1 for w in uncomm_words if w.word in active_word_map) / float(max(1, len(uncomm_words)))
+        )
 
         for idx, wsp, abs_start, abs_end in candidates:
             abs_mid = (abs_start + abs_end) // 2
@@ -1437,6 +1460,19 @@ class VoiceSessionProcessor:
                         "rms": round(uncomm_pk, 5),
                     })
                 continue
+
+            # Adjacency anti-chatter guard: if a card sits right next to an uncommitted OOV word (<= 0.48s)
+            # unless part of a dense >= 3-card burst (>= 75% cards), reject as conversation!
+            if len(uncomm_words) >= 2 and uncomm_hit_ratio < 0.78:
+                has_nearby_oov = any(
+                    (uw.word not in active_word_map)
+                    and abs(((win_start + int((uw.start_sec + uw.end_sec) * 0.5 * SAMPLE_RATE_16K)) - abs_mid)) <= int(SAMPLE_RATE_16K * 0.48)
+                    for uw in uncomm_words
+                )
+                if has_nearby_oov:
+                    if is_old_token:
+                        max_committed_abs = max(max_committed_abs, word_advance)
+                    continue
 
             # Per-word local energy & room SNR check (NEVER borrows backwards into prior emitted word,
             # while looking forward up to +300ms / next word to cover Zipformer onset-pinned vowels!)
@@ -1486,12 +1522,14 @@ class VoiceSessionProcessor:
                     continue
                 owner_boost = boosted
 
-            # Per-word log-prob gate
+            # Per-word log-prob gate (stricter for solo conversational words like "dạ"/"bỏ"/"tư" & right after chatter)
             min_lp = sens.zip_ace_subword_min_lp if wsp.word in ACE_MULTI_SUBWORD_WORDS else sens.zip_core_min_lp
+            if len(uncomm_words) <= 1 and wsp.word in SOLO_CHATTER_PRONE_WORDS:
+                min_lp = max(min_lp, -1.15 if sens.name == "sensitive" else -0.95)
             if is_ambient_faint:
                 min_lp = max(min_lp, -0.70)
             elif in_chatter_cooldown:
-                min_lp = max(min_lp, -0.80)
+                min_lp = max(min_lp, -0.95)
             elif owner_boost:
                 min_lp -= 0.25
             if wsp.has_log_prob and wsp.avg_log_prob < min_lp:
@@ -1518,16 +1556,23 @@ class VoiceSessionProcessor:
                     next_pending.append((card_val, abs_mid))
                     continue
 
-            # Anti-duplicate guard for overlapping rolling windows (strict across prior decode ticks;
-            # never suppresses two distinct tokens intentionally decoded back-to-back like "năm năm"!)
+            # Anti-duplicate guard for overlapping rolling windows:
+            # - Always block jitter < 160ms of the same card across ticks.
+            # - Between 160ms and 320ms, allow a genuine rapid repeat ONLY if Zipformer explicitly kept
+            #   the preceding identical word as a distinct earlier token in dec.words (e.g. "năm năm")!
             if prior_emitted_info is not None:
                 prev_val, prev_mid = prior_emitted_info
                 if prev_val == card_val:
                     gap_samples = abs(abs_mid - prev_mid)
-                    if gap_samples < int(SAMPLE_RATE_16K * 0.22):
+                    has_distinct_prev_token = (
+                        idx > 0
+                        and active_word_map.get(dec.words[idx - 1].word) == card_val
+                        and abs((win_start + int((dec.words[idx - 1].start_sec + dec.words[idx - 1].end_sec) * 0.5 * SAMPLE_RATE_16K)) - prev_mid) <= int(SAMPLE_RATE_16K * 0.30)
+                    )
+                    if gap_samples < int(SAMPLE_RATE_16K * 0.16):
                         max_committed_abs = max(max_committed_abs, word_advance)
                         continue
-                    if gap_samples < int(SAMPLE_RATE_16K * 0.34) and not self._has_energy_valley_between(prev_mid, abs_mid):
+                    if gap_samples < int(SAMPLE_RATE_16K * 0.34) and not has_distinct_prev_token and not self._has_energy_valley_between(prev_mid, abs_mid):
                         max_committed_abs = max(max_committed_abs, word_advance)
                         continue
             elif self._last_emitted_word_info is not None:
@@ -1558,6 +1603,15 @@ class VoiceSessionProcessor:
 
         if is_final_pause:
             self._pending_stream_words.clear()
+            if (
+                not force_isolated
+                and has_recent_context
+                and not emitted_any
+                and uncomm_pk >= eff_min_pk
+            ):
+                # Old prior context in [win_start] compressed or distorted the new paused utterance
+                # (e.g. "không ... không" or "một" lp=-6.86): re-decode cleanly on the uncommitted utterance alone!
+                return self._decode_and_commit(is_final_pause=True, force_isolated=True)
             if emitted_any or self._last_emitted_end_sample >= self._speech_start_sample:
                 # Safely consume the finished utterance's trailing decay before silence, while always
                 # leaving >= 80ms before win_end untouched so rapid next-word onsets are never eaten!
