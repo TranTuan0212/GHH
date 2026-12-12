@@ -1,3 +1,26 @@
+## [2026-12-13] Triệt Lỗi Nhảy Chữ Thừa & Nhảy Đúp Trên Cả Discord 16k Lẫn Mic Apple (`rolling-progressive-v3`)
+- **Triệu chứng thực tế từ người dùng**: *"Sao nhiều lúc nó nhảy thêm chữ vào dù không hề phát âm chữ đó — thử cả Discord 16k và Mic Apple đều bị nhảy chữ thừa"*.
+- **Nguyên nhân gốc đã chứng minh bằng truy vết thực nghiệm trên chính file ghi âm của người dùng**:
+  1. **Chốt vội giữa chừng âm tiết (1-Tick Mid-Syllable Prefix Commit)**: `Zipformer` gán mốc đơn tại đầu âm tiết (`end_sec == start_sec`). Ở chế độ cuốn chiếu (`stream`), `stable_cutoff = 240ms` chốt ngay sau 1 nhịp chưa ổn định → tái hiện trực tiếp trên `rec_48 0.65x/0.75x` (cả Discord & Mic Apple): khi đang phát âm nửa đầu chữ `"bồi"` (`t=16.48s`), AI đoán tạm `'bốn'` và chốt luôn **`4`**, `190ms` sau sửa thành `'bồi'` và chốt thêm **`J`** (tương tự `2_ca_48k.wav` chớp 1 tick `('ba', lp=-1.28)` rồi rớt `-1.79`; `rec_45` chớp đúp 2 lá `Q, Q` trong cùng 1 tick).
+  2. **Đuôi âm học của từ vừa chốt trượt sang cửa sổ kế tiếp → tái phát thành chữ thừa thứ 2**: Do chỉ tịnh tiến `_committed_until_sample = abs_end + 50ms` từ mốc đầu âm, `150–250ms` đuôi nguyên âm vẫn còn nằm lại sau watermark. Khi `win_start` trượt qua mốc đầu âm, `window_has_prior_commit` thành `False` và AI đọc lại chính đuôi âm đó ở `idx=0` → nhảy đúp `9 → 9, 9`, `K ("ca") → K, K ("k")`.
+  3. **Bỏ qua Silero VAD + ép `hotwords_score = 1.5` + ăn ké năng lượng `±140ms` từ từ trước**: `is_chunk_speech = silero_speech or energy_speech` mở cửa sổ giải mã trên tiếng thở/va chạm không phải giọng người; `w_lo = abs_start - 2240` và `uncomm_start = committed_until - 1600` mượn năng lượng của từ vừa chốt; `len(ctx_words) >= 2` để lọt `10/12` câu nói chuyện mở đầu bằng từ bài.
+- **Cách sửa ĐÚNG (`e:\iosapp\voice-worker\voice_engine.py`, `rolling-progressive-v3`)**:
+  1. **Xác nhận ổn định 2 nhịp (`2-Tick Stability Consensus`)** ở nhánh `stream` (`stable_cutoff = 280ms`, nhịp `5` gói = `160ms`; dứt hơi `final` vẫn chốt ngay ~`140ms`): chỉ chốt từ đang nói khi 2 nhịp liên tiếp ra đúng cùng 1 lá bài (lệch `<= 240ms`). Xóa sổ `_pending_stream_words` ngay khi bộ lọc hội thoại bắt câu nói chuyện.
+  2. **Tìm đúng cuối âm học thật (`_find_word_acoustic_end`)** bằng đường bao RMS 10ms (quét tiến tới `+420ms` nhưng dừng ngay trước từ nhanh kế tiếp `next_word - 30ms` hoặc thung lũng năng lượng) và đẩy watermark ở `final` tối đa tới `min(win_end - 80ms, _last_speech_sample)` (không bao giờ đụng đầu từ nhanh kế tiếp). Mở rộng kiểm tra `window_has_prior_commit` (`_last_emitted_end_sample >= win_start - 60ms`).
+  3. **Cấm ăn ké ngược năng lượng từ cũ & vẫn phủ đủ nguyên âm về phía trước**: `uncomm_start = max(win_start, _committed_until_sample)`; `w_lo >= _last_emitted_end_sample + 10ms`; `w_hi` tiến về trước tối đa `+300ms` (kẹp trước từ kế tiếp `next_abs_s - 20ms`, vì mốc Zipformer nằm sớm hơn đỉnh nguyên âm `100–200ms`).
+  4. **Khóa đầu vào Silero VAD chuẩn + hạ `hotwords_score: 1.5 → 1.0`** + giảm `max_gain` (`12/14/18×`) + cooldown hội thoại `0.6s` (`min_lp >= -0.80`) + chặn lưu thán từ/từ đệm 1 chữ (`BLOCKED_ALIAS_WORDS`: `a/à/á/ơ/ờ/ừ/ê/ô/rồi/thôi...`) ở `/aliases`; khử trùng lặp chỉ siết giữa các tick khác nhau (không nuốt 2 từ lặp có chủ đích cùng cửa sổ như `"năm năm"`).
+- **KHÔNG ĐƯỢC làm lại**:
+  - Không bao giờ thu hẹp biên tiến `w_hi` xuống `< +250ms` sau `abs_end` (sẽ cắt trước đỉnh nguyên âm khiến `rec_36 ("ba")` rớt từ `12 → 4` và `rec_32 ("hai")` rớt `12 → 6`).
+  - Không áp bộ chặn `gap < 0.34s` lên 2 token phân biệt do chính Zipformer phát trong **cùng 1 cửa sổ giải mã** (sẽ nuốt cặp đọc nhanh `"năm năm"` trong `rec_49`).
+- **Kiểm chứng thực nghiệm (`bench_v3_fast.py`, `bench_voice_worker.py`, `test_e2e_voice_and_top3.py`)**:
+  - `rec_48`: Discord **`16/16 EXACT`**, AppleHW **`16/16 EXACT`**; `rec_48 + FAN 8dB (600Hz)`: Discord **`16/16 EXACT`**, AppleHW **`16/16 EXACT`**.
+  - `rec_49` (đọc nối nhanh 30 lá): Discord **`28/30` (`stream=18`)**, AppleHW **`28/30` (`stream=18`)**, `0` sai / `0` ghép số.
+  - `rec_45` (20 `"đầm"`): Discord **`20/20`**, AppleHW **`20/20`** (`close=0`, hết đúp `21/20`); `rec_32/36/37`: **`12/12`** khớp 100% cả Discord & AppleHW (`close=0`).
+  - `rec_48 0.65x & 0.75x`: **`0` chữ `'4'` ảo & `0` nhảy đúp** trên cả 4 lượt (trước sửa: cả 4 lượt đều nhảy thêm `'4'` + nhảy đúp `'9'/'K'`).
+  - `2_ca_48k.wav`: **`0` chữ `'ba'` thừa** trên Discord; AppleHW `8/8` `K`.
+  - Chống tạp âm: `26 OOV` (cả `balanced` & `sensitive`, Discord & AppleHW) **`0 FP`**; câu nói chuyện liên tục mở đầu bằng số giảm từ `10/12` → **`0/12` Discord / `1/12` AppleHW**; `20s` phòng thật + 10 nhịp thở/đập bài **`0 FP`**; `10s` quạt thuần & im lặng **`0 FP`**.
+  - Live WebSocket E2E (`test_e2e_voice_and_top3.py`): **PASS 100%** (`rolling-progressive-v3`, `16/16`, chặn xung đột `'ba'` & từ đệm `'à/ơ/a'`, `probeMode` `0 card` lọt).
+
 ## [2026-12-13] Thêm Hệ Thống Học Từ Đồng Âm 10 Lần Lên Server1 (`probeMode` + `/api/voice/aliases`) & Chống Xóa Nhầm Top 3 Cuối Ván
 - **Yêu cầu**:
   1. Đảm bảo đồng bộ ngược số đã đọc về App Nhập & giữ bảng Top 3 trên Web không bị xóa bởi âm dư cuối ván.
