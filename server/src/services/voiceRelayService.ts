@@ -37,6 +37,7 @@ export interface VoiceRelayHooks {
 
 const VOICE_WORKER_WS_URL = process.env.VOICE_WORKER_WS_URL || 'ws://127.0.0.1:4010/ws';
 const VOICE_WORKER_HEALTH_URL = process.env.VOICE_WORKER_HEALTH_URL || 'http://127.0.0.1:4010/health';
+const VOICE_WORKER_HTTP_BASE = VOICE_WORKER_HEALTH_URL.replace(/\/health\/?$/, '');
 
 export async function fetchVoiceWorkerHealth(): Promise<{ online: boolean; details?: any; error?: string }> {
   try {
@@ -51,6 +52,69 @@ export async function fetchVoiceWorkerHealth(): Promise<{ online: boolean; detai
     return { online: Boolean(details?.ready), details };
   } catch (err: any) {
     return { online: false, error: err?.message || 'Voice worker unavailable' };
+  }
+}
+
+export async function fetchRoomVoiceAliases(roomId: string): Promise<{ ok: boolean; roomId: string; aliases: Record<string, string[]>; wordCount: number; updatedAt: number; error?: string }> {
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 2500);
+    const resp = await fetch(`${VOICE_WORKER_HTTP_BASE}/aliases/${encodeURIComponent(roomId)}`, { signal: ctrl.signal });
+    clearTimeout(timer);
+    const data = await resp.json();
+    if (!resp.ok) {
+      return { ok: false, roomId, aliases: {}, wordCount: 0, updatedAt: 0, error: data?.error || `HTTP ${resp.status}` };
+    }
+    return data;
+  } catch (err: any) {
+    return { ok: false, roomId, aliases: {}, wordCount: 0, updatedAt: 0, error: err?.message || 'Voice worker unavailable' };
+  }
+}
+
+export async function saveRoomVoiceAliases(
+  roomId: string,
+  payload: { aliases?: Record<string, string[]>; cardValue?: string; words?: string[]; merge?: boolean }
+): Promise<{ ok: boolean; roomId: string; aliases: Record<string, string[]>; wordCount: number; updatedAt: number; error?: string }> {
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 3000);
+    const resp = await fetch(`${VOICE_WORKER_HTTP_BASE}/aliases/${encodeURIComponent(roomId)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: ctrl.signal
+    });
+    clearTimeout(timer);
+    const data = await resp.json();
+    if (!resp.ok) {
+      return { ok: false, roomId, aliases: {}, wordCount: 0, updatedAt: 0, error: data?.error || `HTTP ${resp.status}` };
+    }
+    return data;
+  } catch (err: any) {
+    return { ok: false, roomId, aliases: {}, wordCount: 0, updatedAt: 0, error: err?.message || 'Voice worker unavailable' };
+  }
+}
+
+export async function deleteRoomVoiceAliases(
+  roomId: string,
+  cardValue?: string
+): Promise<{ ok: boolean; roomId: string; aliases: Record<string, string[]>; wordCount: number; updatedAt: number; error?: string }> {
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 2500);
+    const qs = cardValue ? `?cardValue=${encodeURIComponent(cardValue)}` : '';
+    const resp = await fetch(`${VOICE_WORKER_HTTP_BASE}/aliases/${encodeURIComponent(roomId)}${qs}`, {
+      method: 'DELETE',
+      signal: ctrl.signal
+    });
+    clearTimeout(timer);
+    const data = await resp.json();
+    if (!resp.ok) {
+      return { ok: false, roomId, aliases: {}, wordCount: 0, updatedAt: 0, error: data?.error || `HTTP ${resp.status}` };
+    }
+    return data;
+  } catch (err: any) {
+    return { ok: false, roomId, aliases: {}, wordCount: 0, updatedAt: 0, error: err?.message || 'Voice worker unavailable' };
   }
 }
 
@@ -103,12 +167,15 @@ export function attachVoiceWebSocketRelay(
     const isBluetooth = parsedUrl.searchParams.get('isBluetooth') === 'true';
     const sensitivity = parsedUrl.searchParams.get('sensitivity') || 'balanced';
     const ownerLock = parsedUrl.searchParams.get('ownerLock') === 'true';
+    const probeMode = parsedUrl.searchParams.get('probeMode') === 'true';
     const deviceName = parsedUrl.searchParams.get('deviceName') || 'iPhone Mic';
 
-    if (!activeMicSocketsByRoom.has(targetRoomId)) {
-      activeMicSocketsByRoom.set(targetRoomId, new Set());
+    if (!probeMode) {
+      if (!activeMicSocketsByRoom.has(targetRoomId)) {
+        activeMicSocketsByRoom.set(targetRoomId, new Set());
+      }
+      activeMicSocketsByRoom.get(targetRoomId)!.add(clientWs);
     }
-    activeMicSocketsByRoom.get(targetRoomId)!.add(clientWs);
 
     // Connect upstream to local Python Voice AI Worker
     const workerUrl = new URL(VOICE_WORKER_WS_URL);
@@ -119,6 +186,7 @@ export function attachVoiceWebSocketRelay(
     workerUrl.searchParams.set('isBluetooth', String(isBluetooth));
     workerUrl.searchParams.set('sensitivity', sensitivity);
     workerUrl.searchParams.set('ownerLock', String(ownerLock));
+    workerUrl.searchParams.set('probeMode', String(probeMode));
 
     const workerWs = new WsWebSocket(workerUrl.toString());
     const pendingToWorker: Array<{ data: any; isBinary: boolean }> = [];
@@ -126,7 +194,7 @@ export function attachVoiceWebSocketRelay(
     let lastMicStatus: VoiceMicStatusPayload = {
       roomId: targetRoomId,
       active: true,
-      activeDenoiser: denoiseMode === 'apple_hw' ? 'apple_hw' : 'dpdfnet2_48k_hr',
+      activeDenoiser: denoiseMode === 'apple_hw' ? 'apple_hw' : 'dpdfnet2_16k',
       sampleRate,
       denoiseMode,
       deviceName,
@@ -134,7 +202,7 @@ export function attachVoiceWebSocketRelay(
     };
 
     console.log(
-      `[VoiceRelay] 🎙️ Mic connected user=${user.username} room=${targetRoomId} sr=${sampleRate} mode=${denoiseMode} appleVI=${appleVoiceIsolation}`
+      `[VoiceRelay] 🎙️ Mic connected user=${user.username} room=${targetRoomId} sr=${sampleRate} mode=${denoiseMode} appleVI=${appleVoiceIsolation} probe=${probeMode}`
     );
 
     workerWs.on('open', () => {
@@ -157,9 +225,14 @@ export function attachVoiceWebSocketRelay(
         return;
       }
 
-      // Forward every event (ready, config_ack, card, rejected, telemetry, enroll_result) to the Mic iPhone
+      // Forward every event (ready, config_ack, card, probe_word, rejected, telemetry) to the Mic iPhone
       if (clientWs.readyState === WsWebSocket.OPEN) {
         clientWs.send(text);
+      }
+
+      // Trong chế độ Học Từ Đồng Âm (probeMode=true): KHÔNG broadcast lá bài lên Web / App Nhập
+      if (probeMode) {
+        return;
       }
 
       if (ev.type === 'ready' || ev.type === 'config_ack') {
@@ -243,21 +316,23 @@ export function attachVoiceWebSocketRelay(
         }
       } catch {}
 
-      const set = activeMicSocketsByRoom.get(targetRoomId);
-      if (set) {
-        set.delete(clientWs);
-        if (set.size === 0) {
-          activeMicSocketsByRoom.delete(targetRoomId);
-          const offStatus: VoiceMicStatusPayload = {
-            ...lastMicStatus,
-            active: false,
-            updatedAt: Date.now()
-          };
-          hooks.onMicStatusChanged(offStatus);
-          io.to(`room_${targetRoomId}`).emit('voice_mic_status', offStatus);
+      if (!probeMode) {
+        const set = activeMicSocketsByRoom.get(targetRoomId);
+        if (set) {
+          set.delete(clientWs);
+          if (set.size === 0) {
+            activeMicSocketsByRoom.delete(targetRoomId);
+            const offStatus: VoiceMicStatusPayload = {
+              ...lastMicStatus,
+              active: false,
+              updatedAt: Date.now()
+            };
+            hooks.onMicStatusChanged(offStatus);
+            io.to(`room_${targetRoomId}`).emit('voice_mic_status', offStatus);
+          }
         }
       }
-      console.log(`[VoiceRelay] ⏹️ Mic disconnected room=${targetRoomId}`);
+      console.log(`[VoiceRelay] ⏹️ Mic disconnected room=${targetRoomId} probe=${probeMode}`);
     };
 
     clientWs.on('close', cleanup);

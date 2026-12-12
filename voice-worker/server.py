@@ -40,6 +40,41 @@ async def handle_health(_request: web.Request) -> web.Response:
     return web.json_response(info)
 
 
+async def handle_get_aliases(request: web.Request) -> web.Response:
+    room_id = request.match_info.get("roomId", "default")
+    return web.json_response(models.get_room_aliases_info(room_id))
+
+
+async def handle_save_aliases(request: web.Request) -> web.Response:
+    room_id = request.match_info.get("roomId", "default")
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "Invalid JSON body"}, status=400)
+    aliases = body.get("aliases")
+    merge = bool(body.get("merge", True))
+    if not isinstance(aliases, dict):
+        # Also allow single-card payload { cardValue: "13", words: ["da", "gia"] }
+        cv = body.get("cardValue")
+        words = body.get("words")
+        if cv and isinstance(words, list):
+            aliases = {str(cv): words}
+            merge = True
+        else:
+            return web.json_response({"ok": False, "error": "Missing aliases object"}, status=400)
+    result = models.set_room_aliases(room_id, aliases, merge=merge)
+    print(f"[VoiceWorker] Saved aliases room={room_id} words={result['wordCount']}", flush=True)
+    return web.json_response(result)
+
+
+async def handle_delete_aliases(request: web.Request) -> web.Response:
+    room_id = request.match_info.get("roomId", "default")
+    card_value = request.query.get("cardValue") or None
+    result = models.delete_room_aliases(room_id, card_value=card_value)
+    print(f"[VoiceWorker] Deleted aliases room={room_id} card={card_value or 'ALL'}", flush=True)
+    return web.json_response(result)
+
+
 async def handle_ws(request: web.Request) -> web.WebSocketResponse:
     global active_sessions
     ws = web.WebSocketResponse(max_msg_size=4 * 1024 * 1024, heartbeat=20.0)
@@ -52,6 +87,7 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
     is_bt = request.query.get("isBluetooth", "false").lower() == "true"
     sensitivity = request.query.get("sensitivity", "balanced")
     owner_lock = request.query.get("ownerLock", "false").lower() == "true"
+    probe_mode = request.query.get("probeMode", "false").lower() == "true"
 
     loop = asyncio.get_running_loop()
 
@@ -66,13 +102,16 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
             is_bluetooth=is_bt,
             sensitivity=sensitivity,
             owner_lock=owner_lock,
+            probe_mode=probe_mode,
         ),
     )
 
     active_sessions += 1
+    alias_info = models.get_room_aliases_info(room_id)
     print(
         f"[VoiceWorker] Session OPEN room={room_id} sid={processor.voice_session_id} sr={processor.sample_rate} "
-        f"mode={processor.denoise_mode} denoiser={processor.active_denoiser_tag} (active={active_sessions})",
+        f"mode={processor.denoise_mode} denoiser={processor.active_denoiser_tag} probe={probe_mode} "
+        f"aliases={alias_info['wordCount']} (active={active_sessions})",
         flush=True,
     )
 
@@ -83,6 +122,8 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
         "activeDenoiser": processor.active_denoiser_tag,
         "sampleRate": processor.sample_rate,
         "asrModel": models.health_info()["asrModel"],
+        "probeMode": processor.probe_mode,
+        "aliasesCount": alias_info["wordCount"],
         "voiceprintClips": models.get_room_voiceprint_count(room_id),
         "serverTime": int(time.time() * 1000),
     })
@@ -197,6 +238,9 @@ def create_app() -> web.Application:
     app = web.Application()
     app.router.add_get("/health", handle_health)
     app.router.add_get("/ws", handle_ws)
+    app.router.add_get("/aliases/{roomId}", handle_get_aliases)
+    app.router.add_post("/aliases/{roomId}", handle_save_aliases)
+    app.router.add_delete("/aliases/{roomId}", handle_delete_aliases)
     return app
 
 

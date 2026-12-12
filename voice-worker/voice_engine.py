@@ -80,6 +80,15 @@ CARD_DISPLAY_MAP: Dict[str, str] = {
     "8": "8", "9": "9", "10": "10", "11": "J", "12": "Q", "13": "K", "__hidden__": "0",
 }
 
+VALID_CARD_VALUES = set(CARD_DISPLAY_MAP.keys())
+
+CARD_ALIAS_NORMALIZE_MAP: Dict[str, str] = {
+    "0": "__hidden__", "__hidden__": "__hidden__",
+    "a": "1", "1": "1", "2": "2", "3": "3", "4": "4", "5": "5",
+    "6": "6", "7": "7", "8": "8", "9": "9", "10": "10",
+    "j": "11", "11": "11", "q": "12", "12": "12", "k": "13", "13": "13",
+}
+
 ACE_MULTI_SUBWORD_WORDS = {"xì", "sì", "át", "ách"}
 BLOCKED_CHATTER_PAIRS = {"dạ không", "không bỏ", "bỏ không"}
 
@@ -172,8 +181,11 @@ class SharedVoiceModels:
         self.data_dir = data_dir
         self.voiceprints_dir = data_dir / "voiceprints"
         self.voiceprints_dir.mkdir(parents=True, exist_ok=True)
+        self.aliases_dir = data_dir / "aliases"
+        self.aliases_dir.mkdir(parents=True, exist_ok=True)
         self.asr_threads = max(1, asr_threads)
         self._speaker_lock = threading.Lock()
+        self._aliases_lock = threading.Lock()
 
         den_dir = models_dir / "denoiser"
         self.dpdfnet_48k_path = self._first_existing([
@@ -253,6 +265,11 @@ class SharedVoiceModels:
 
         self._voiceprints: Dict[str, dict] = {}
         self._load_all_voiceprints()
+
+        self._room_aliases_by_card: Dict[str, Dict[str, List[str]]] = {}
+        self._room_word_maps: Dict[str, Dict[str, str]] = {}
+        self._room_aliases_updated_at: Dict[str, int] = {}
+        self._load_all_aliases()
 
     @staticmethod
     def _first_existing(candidates: List[Path]) -> Optional[Path]:
@@ -530,6 +547,159 @@ class SharedVoiceModels:
         th = sens.owner_min_sim
         return True, sim >= th, sim >= (th + 0.06), sim, th
 
+    # MARK: - Per-Room Custom Card Homophones / Aliases ("Học Từ Đồng Âm 10 Lần Lên Server1")
+    @staticmethod
+    def normalize_card_value(raw_card: str) -> Optional[str]:
+        return CARD_ALIAS_NORMALIZE_MAP.get(str(raw_card or "").strip().lower())
+
+    @staticmethod
+    def normalize_alias_word(raw_word: str) -> Optional[str]:
+        cleaned = str(raw_word or "").strip().lower()
+        cleaned = cleaned.strip(".,!?;:\"'()[]{}<>-_/\\")
+        if not cleaned or len(cleaned) > 24 or " " in cleaned:
+            return None
+        return cleaned
+
+    def _rebuild_room_word_map_locked(self, key: str) -> None:
+        by_card = self._room_aliases_by_card.get(key, {})
+        if not by_card:
+            self._room_word_maps.pop(key, None)
+            return
+        merged = dict(CORE_CARD_WORD_MAP)
+        for card_val, words in by_card.items():
+            for w in words:
+                # Never overwrite a built-in core word that belongs to a DIFFERENT card
+                core_owner = CORE_CARD_WORD_MAP.get(w)
+                if core_owner is not None and core_owner != card_val:
+                    continue
+                merged[w] = card_val
+        self._room_word_maps[key] = merged
+
+    def _load_all_aliases(self) -> None:
+        for fp in self.aliases_dir.glob("*.json"):
+            try:
+                data = json.loads(fp.read_text(encoding="utf-8"))
+                raw_aliases = data.get("aliases", {})
+                if not isinstance(raw_aliases, dict):
+                    continue
+                cleaned_by_card: Dict[str, List[str]] = {}
+                for raw_card, raw_words in raw_aliases.items():
+                    card_val = self.normalize_card_value(raw_card)
+                    if not card_val or not isinstance(raw_words, list):
+                        continue
+                    valid_words: List[str] = []
+                    seen = set()
+                    for rw in raw_words:
+                        w = self.normalize_alias_word(rw)
+                        if not w or w in seen:
+                            continue
+                        core_owner = CORE_CARD_WORD_MAP.get(w)
+                        if core_owner is not None and core_owner != card_val:
+                            continue
+                        seen.add(w)
+                        valid_words.append(w)
+                    if valid_words:
+                        cleaned_by_card[card_val] = valid_words
+                if cleaned_by_card:
+                    self._room_aliases_by_card[fp.stem] = cleaned_by_card
+                    self._room_aliases_updated_at[fp.stem] = int(data.get("updatedAt", 0))
+                    self._rebuild_room_word_map_locked(fp.stem)
+            except Exception:
+                pass
+
+    def get_room_word_map(self, room_id: str) -> Dict[str, str]:
+        key = self._safe_room_key(room_id)
+        with self._aliases_lock:
+            return self._room_word_maps.get(key) or CORE_CARD_WORD_MAP
+
+    def get_room_aliases_info(self, room_id: str) -> dict:
+        key = self._safe_room_key(room_id)
+        with self._aliases_lock:
+            by_card = {k: list(v) for k, v in self._room_aliases_by_card.get(key, {}).items()}
+            updated_at = self._room_aliases_updated_at.get(key, 0)
+        word_count = sum(len(v) for v in by_card.values())
+        return {
+            "ok": True,
+            "roomId": room_id,
+            "aliases": by_card,
+            "wordCount": word_count,
+            "updatedAt": updated_at,
+        }
+
+    def set_room_aliases(
+        self,
+        room_id: str,
+        aliases_by_card: Dict[str, List[str]],
+        merge: bool = True,
+    ) -> dict:
+        key = self._safe_room_key(room_id)
+        now_ms = int(time.time() * 1000)
+        with self._aliases_lock:
+            current: Dict[str, List[str]] = (
+                {k: list(v) for k, v in self._room_aliases_by_card.get(key, {}).items()}
+                if merge
+                else {}
+            )
+            for raw_card, raw_words in (aliases_by_card or {}).items():
+                card_val = self.normalize_card_value(raw_card)
+                if not card_val or not isinstance(raw_words, list):
+                    continue
+                valid_words: List[str] = []
+                seen = set()
+                for rw in raw_words:
+                    w = self.normalize_alias_word(rw)
+                    if not w or w in seen:
+                        continue
+                    core_owner = CORE_CARD_WORD_MAP.get(w)
+                    if core_owner is not None and core_owner != card_val:
+                        continue
+                    seen.add(w)
+                    valid_words.append(w)
+                if valid_words:
+                    # Remove any of these words from other custom cards so 1 word maps unambiguously
+                    for other_card in list(current.keys()):
+                        if other_card != card_val:
+                            current[other_card] = [w for w in current[other_card] if w not in seen]
+                            if not current[other_card]:
+                                current.pop(other_card, None)
+                    current[card_val] = valid_words
+                else:
+                    current.pop(card_val, None)
+
+            if current:
+                self._room_aliases_by_card[key] = current
+                self._room_aliases_updated_at[key] = now_ms
+                self._rebuild_room_word_map_locked(key)
+                out_path = self.aliases_dir / f"{key}.json"
+                out_path.write_text(
+                    json.dumps({"roomId": room_id, "aliases": current, "updatedAt": now_ms}, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+            else:
+                self._room_aliases_by_card.pop(key, None)
+                self._room_word_maps.pop(key, None)
+                self._room_aliases_updated_at[key] = now_ms
+                out_path = self.aliases_dir / f"{key}.json"
+                if out_path.exists():
+                    out_path.unlink()
+
+            saved_copy = {k: list(v) for k, v in current.items()}
+
+        return {
+            "ok": True,
+            "roomId": room_id,
+            "aliases": saved_copy,
+            "wordCount": sum(len(v) for v in saved_copy.values()),
+            "updatedAt": now_ms,
+        }
+
+    def delete_room_aliases(self, room_id: str, card_value: Optional[str] = None) -> dict:
+        if card_value:
+            norm = self.normalize_card_value(card_value)
+            if norm:
+                return self.set_room_aliases(room_id, {norm: []}, merge=True)
+        return self.set_room_aliases(room_id, {}, merge=False)
+
     def health_info(self) -> dict:
         return {
             "ready": True,
@@ -564,6 +734,7 @@ class VoiceSessionProcessor:
         sensitivity: str = "balanced",
         owner_lock: bool = False,
         attenuation_limit_db: float = 0.0,
+        probe_mode: bool = False,
     ):
         self.models = models
         self.room_id = room_id
@@ -576,6 +747,7 @@ class VoiceSessionProcessor:
         self.owner_lock = bool(owner_lock)
         self.attenuation_limit_db = float(attenuation_limit_db)
         self.enroll_mode = False
+        self.probe_mode = bool(probe_mode)
 
         self.denoiser, self.active_denoiser_tag, self.denoiser_sr = models.create_denoiser(
             denoise_mode=self.denoise_mode,
@@ -656,6 +828,8 @@ class VoiceSessionProcessor:
             self.owner_lock = bool(cfg["ownerLock"])
         if "enrollMode" in cfg:
             self.enroll_mode = bool(cfg["enrollMode"])
+        if "probeMode" in cfg:
+            self.probe_mode = bool(cfg["probeMode"])
 
         if reinit_denoiser:
             self.denoiser, self.active_denoiser_tag, self.denoiser_sr = self.models.create_denoiser(
@@ -1022,6 +1196,53 @@ class VoiceSessionProcessor:
         if not candidates:
             return events
 
+        # Per-room dynamic card map (built-in 14 cards + user-saved custom homophones on Server1)
+        active_word_map = self.models.get_room_word_map(self.room_id)
+
+        # PROBE MODE (Học Từ Đồng Âm 10 Lần): trả về mọi từ thật AI nghe được để người dùng
+        # kiểm tra & bấm Lưu lên Server1 (KHÔNG phát sự kiện card lên bàn chơi / Web).
+        if self.probe_mode:
+            max_committed_abs = self._committed_until_sample
+            for _, wsp, abs_start, abs_end in candidates:
+                abs_mid = (abs_start + abs_end) // 2
+                word_advance = max(abs_end + 800, abs_mid + 800)
+                w_lo = max(self._ring_base_sample, abs_start - 2240)
+                w_hi = min(win_end, abs_end + 2240)
+                w_clean = self._slice_abs(self._clean_ring, w_lo, w_hi)
+                w_raw = self._slice_abs(self._raw_ring, w_lo, w_hi)
+                w_pk = self._peak_rms(w_clean)
+                w_room_snr = self._peak_rms(w_raw) / bg_raw
+                if w_pk < eff_min_pk or w_room_snr < 1.65:
+                    if is_final_pause:
+                        max_committed_abs = max(max_committed_abs, word_advance)
+                    continue
+                if self._last_emitted_word_info is not None:
+                    prev_w, prev_mid = self._last_emitted_word_info
+                    if prev_w == wsp.word and abs(abs_mid - prev_mid) < int(SAMPLE_RATE_16K * 0.16):
+                        max_committed_abs = max(max_committed_abs, word_advance)
+                        continue
+                norm_w = self.models.normalize_alias_word(wsp.word)
+                if not norm_w:
+                    max_committed_abs = max(max_committed_abs, word_advance)
+                    continue
+                self._last_emitted_word_info = (norm_w, abs_mid)
+                self._last_emitted_end_sample = max(self._last_emitted_end_sample, abs_end)
+                max_committed_abs = max(max_committed_abs, word_advance)
+                events.append({
+                    "type": "probe_word",
+                    "roomId": self.room_id,
+                    "word": norm_w,
+                    "matchedCard": active_word_map.get(norm_w),
+                    "coreCard": CORE_CARD_WORD_MAP.get(norm_w),
+                    "isCoreWord": norm_w in CORE_CARD_WORD_MAP,
+                    "logProb": round(wsp.avg_log_prob, 2),
+                    "rms": round(w_pk, 5),
+                    "latencyMs": round(dec.elapsed_ms, 1),
+                    "timestamp": int(time.time() * 1000),
+                })
+            self._committed_until_sample = max_committed_abs
+            return events
+
         # Anti-chatter check on the full ~2-3s rolling context window (allows card-dominant rapid bursts!)
         ctx_words = dec.words
         if len(ctx_words) >= 2:
@@ -1031,7 +1252,7 @@ class VoiceSessionProcessor:
                     self._committed_until_sample = max(self._committed_until_sample, last_end + 800)
                 return [{"type": "rejected", "reason": f'Câu hội thoại ("{dec.text}")', "rms": round(uncomm_pk, 5)}]
 
-            card_hits = sum(1 for w in ctx_words if w.word in CORE_CARD_WORD_MAP)
+            card_hits = sum(1 for w in ctx_words if w.word in active_word_map)
             # If majority of words in context are NON-card words -> ordinary conversation -> BLOCK 100%!
             # If >= 60% are valid card words -> rapid card reading -> NEVER discard the whole burst!
             if (card_hits / len(ctx_words)) < 0.60:
@@ -1054,7 +1275,7 @@ class VoiceSessionProcessor:
             # Advance watermark just past THIS word's actual acoustic end (+50ms), NEVER to win_end!
             word_advance = max(abs_end + 800, abs_mid + 800)
 
-            if wsp.word not in CORE_CARD_WORD_MAP:
+            if wsp.word not in active_word_map:
                 if is_old_token:
                     max_committed_abs = max(max_committed_abs, word_advance)
                     events.append({
@@ -1122,7 +1343,8 @@ class VoiceSessionProcessor:
                     })
                 continue
 
-            card_val = CORE_CARD_WORD_MAP[wsp.word]
+            card_val = active_word_map[wsp.word]
+            is_custom_alias = wsp.word not in CORE_CARD_WORD_MAP
             # Anti-duplicate guard for overlapping rolling windows (same card within 160ms)
             if self._last_emitted_word_info is not None:
                 prev_val, prev_mid = self._last_emitted_word_info
@@ -1136,12 +1358,13 @@ class VoiceSessionProcessor:
             q = max(0.0, min(1.0, 1.0 + wsp.avg_log_prob / 2.2))
             conf = max(76, min(99, round(76.0 + q * 23.0))) if wsp.has_log_prob else 95
             mode_tag = "final" if is_final_pause else "stream"
+            alias_prefix = "alias:" if is_custom_alias else ""
             events.append(
                 self._emit_card(
                     card_value=card_val,
                     raw_word=wsp.word,
                     confidence=conf,
-                    source_tag=f"{mode_tag}:{wsp.word}",
+                    source_tag=f"{mode_tag}:{alias_prefix}{wsp.word}",
                     latency_ms=dec.elapsed_ms,
                 )
             )

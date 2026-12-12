@@ -1,3 +1,18 @@
+## [2026-12-13] Thêm Hệ Thống Học Từ Đồng Âm 10 Lần Lên Server1 (`probeMode` + `/api/voice/aliases`) & Chống Xóa Nhầm Top 3 Cuối Ván
+- **Yêu cầu**:
+  1. Đảm bảo đồng bộ ngược số đã đọc về App Nhập & giữ bảng Top 3 trên Web không bị xóa bởi âm dư cuối ván.
+  2. Tích hợp học từ đồng âm theo phòng khi người dùng đọc 10 lần mỗi lá bài (vd đọc `"già"` 10 lần ra `"già, dạ, da, gia"`) → bấm Lưu đẩy trực tiếp lên Server1 thay thế Khóa Giọng Chủ.
+- **Thay đổi (`e:\iosapp`)**:
+  1. `voice-worker/voice_engine.py` & `voice-worker/server.py`:
+     - Lưu & nạp bền vững từ đồng âm theo phòng tại `voice-worker/data/aliases/<roomId>.json` (`get_room_word_map`, `set_room_aliases`, `delete_room_aliases`), có lá chắn **không cho từ đồng âm ghi đè từ lõi thuộc lá bài khác** (vd không cho `"ba"` đè từ lá `3` sang `K`), cập nhật live 0ms không cần restart.
+     - Thêm `probeMode=true` trên `/ws` trả về sự kiện `probe_word` cho từng lượt đọc 10 lần (KHÔNG phát `card` lên bàn chơi/Web); thêm HTTP API nội bộ `GET/POST/DELETE /aliases/{roomId}`.
+  2. `server/src/services/voiceRelayService.ts` & `server/src/index.ts`:
+     - Relay `probeMode` (tuyệt đối không broadcast `remote_card_received` hay `voice_mic_status` khi `probeMode=true`), thêm API xác thực JWT `GET/POST/DELETE /api/voice/aliases` (kèm phát `voice_aliases_updated` vào phòng).
+     - Bảo vệ `roomRoundResults` trong **`2.5s`** sau khi App Nhập vừa chốt Top 3 để 1 âm dư cuối hơi không xóa nhầm bảng Top 3 trên Web; gửi kèm `liveCardsUpdatedAt` trong `initial_state` giúp App Nhập bù lá khi nối lại giữa ván.
+- **Kiểm chứng**:
+  - `server` (`npm run build` / `tsc`): **PASS 0 lỗi**.
+  - `test_e2e_voice_and_top3.py` (Live WebSocket + Aliases + Probe Mode): `rec_48` **`16/16` exact**, `POST /aliases` lưu `{"13": ["da", "gia"]}` và chặn xung đột `"ba"` thành công, `probeMode=true` nhận đúng `probe_word` và **`0 card` lọt ra ngoài** — **PASS 100%**.
+
 ## [2026-12-13] Nâng cấp Server1 Voice AI v2 (Rolling-Context Progressive ASR + Discord 16kHz + Miễn giới hạn phòng cho App Nhập + HTTP Fallback Top 3)
 - **Triệu chứng thực tế từ người dùng**:
   1. Lá bài / kết quả không đồng bộ chắc chắn giữa Web ↔ App Nhập và Top 3 không phải lúc nào cũng lên được Web Server.

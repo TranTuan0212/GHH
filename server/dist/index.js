@@ -41,6 +41,7 @@ const io = new socket_io_1.Server(server, {
 const wssControl = new ws_1.WebSocketServer({ noServer: true });
 const iosControlClients = new Map();
 const roomLiveCards = new Map();
+const roomLiveCardsUpdatedAt = new Map();
 const roomRoundResults = new Map();
 const roomVoiceMicStatus = new Map();
 const roomAppInputSockets = new Map();
@@ -88,7 +89,10 @@ const voiceRelay = (0, voiceRelayService_1.attachVoiceWebSocketRelay)(server, io
         const prev = roomLiveCards.get(ev.roomId) || [];
         const next = [...prev, val].slice(-120);
         roomLiveCards.set(ev.roomId, next);
-        if (roomRoundResults.has(ev.roomId)) {
+        roomLiveCardsUpdatedAt.set(ev.roomId, Date.now());
+        // Bảo vệ bảng Top 3 trong 2.5s sau khi App Nhập vừa chốt kết quả để 1 từ dư cuối hơi KHÔNG xóa mất Top 3 trên Web
+        const existingRes = roomRoundResults.get(ev.roomId);
+        if (existingRes && Date.now() - existingRes.timestamp > 2500) {
             roomRoundResults.delete(ev.roomId);
             io.to(`room_${ev.roomId}`).emit('round_result_cleared', { roomId: ev.roomId });
         }
@@ -285,6 +289,46 @@ app.post('/api/voice/round-result/clear', auth_1.authMiddleware, (req, res) => {
     roomRoundResults.delete(targetRoomId);
     io.to(`room_${targetRoomId}`).emit('round_result_cleared', { roomId: targetRoomId });
     res.json({ ok: true, roomId: targetRoomId });
+});
+// Quản lý Từ Đồng Âm Riêng Theo Phòng ("Học 10 lần lưu lên Server1" thay cho Khóa Giọng Chủ)
+app.get('/api/voice/aliases', auth_1.authMiddleware, async (req, res) => {
+    const user = req.user;
+    if (!user)
+        return res.status(401).json({ error: 'Unauthorized' });
+    const reqRoomId = typeof req.query?.roomId === 'string' ? req.query.roomId : '';
+    const targetRoomId = user.role === 'ADMIN' && reqRoomId ? reqRoomId : user.id;
+    const result = await (0, voiceRelayService_1.fetchRoomVoiceAliases)(targetRoomId);
+    res.status(result.ok ? 200 : 503).json(result);
+});
+app.post('/api/voice/aliases', auth_1.authMiddleware, async (req, res) => {
+    const user = req.user;
+    if (!user)
+        return res.status(401).json({ error: 'Unauthorized' });
+    const reqRoomId = typeof req.body?.roomId === 'string' ? req.body.roomId : '';
+    const targetRoomId = user.role === 'ADMIN' && reqRoomId ? reqRoomId : user.id;
+    const result = await (0, voiceRelayService_1.saveRoomVoiceAliases)(targetRoomId, {
+        aliases: req.body?.aliases,
+        cardValue: req.body?.cardValue,
+        words: req.body?.words,
+        merge: req.body?.merge !== undefined ? Boolean(req.body.merge) : true
+    });
+    if (result.ok) {
+        io.to(`room_${targetRoomId}`).emit('voice_aliases_updated', result);
+    }
+    res.status(result.ok ? 200 : 503).json(result);
+});
+app.delete('/api/voice/aliases', auth_1.authMiddleware, async (req, res) => {
+    const user = req.user;
+    if (!user)
+        return res.status(401).json({ error: 'Unauthorized' });
+    const reqRoomId = typeof req.query?.roomId === 'string' ? req.query.roomId : '';
+    const cardValue = typeof req.query?.cardValue === 'string' ? req.query.cardValue : undefined;
+    const targetRoomId = user.role === 'ADMIN' && reqRoomId ? reqRoomId : user.id;
+    const result = await (0, voiceRelayService_1.deleteRoomVoiceAliases)(targetRoomId, cardValue);
+    if (result.ok) {
+        io.to(`room_${targetRoomId}`).emit('voice_aliases_updated', result);
+    }
+    res.status(result.ok ? 200 : 503).json(result);
 });
 // Server Info (returns detected host LAN IP addresses for mobile app connection)
 // QUAN TRỌNG: khi iPhone kết nối qua tunnel, trả về URL RTMP dựa trên Host header thay vì IP LAN.
@@ -682,6 +726,7 @@ io.on('connection', (socket) => {
             latestGps: latestGps || null,
             cardEntries,
             liveCards: roomLiveCards.get(roomId) || [],
+            liveCardsUpdatedAt: roomLiveCardsUpdatedAt.get(roomId) || 0,
             roundResult: roomRoundResults.get(roomId) || null,
             voiceMicStatus: roomVoiceMicStatus.get(roomId) || null,
             appInputConnected: (roomAppInputSockets.get(roomId)?.size || 0) > 0,
@@ -801,9 +846,11 @@ io.on('connection', (socket) => {
         if (action === 'ADD' && data.cardValue) {
             const val = data.cardValue === '__hidden__' ? '0' : String(data.cardValue);
             roomLiveCards.set(targetRoomId, [...prevCards, val].slice(-120));
+            roomLiveCardsUpdatedAt.set(targetRoomId, Date.now());
         }
         else if (action === 'DELETE') {
             roomLiveCards.set(targetRoomId, prevCards.slice(0, -1));
+            roomLiveCardsUpdatedAt.set(targetRoomId, Date.now());
             if (roomRoundResults.has(targetRoomId)) {
                 roomRoundResults.delete(targetRoomId);
                 io.to(`room_${targetRoomId}`).emit('round_result_cleared', { roomId: targetRoomId });
@@ -811,6 +858,7 @@ io.on('connection', (socket) => {
         }
         else if (action === 'CLEAR') {
             roomLiveCards.set(targetRoomId, []);
+            roomLiveCardsUpdatedAt.set(targetRoomId, Date.now());
             if (roomRoundResults.has(targetRoomId)) {
                 roomRoundResults.delete(targetRoomId);
                 io.to(`room_${targetRoomId}`).emit('round_result_cleared', { roomId: targetRoomId });
