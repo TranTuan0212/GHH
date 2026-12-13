@@ -1878,27 +1878,28 @@ class VoiceSessionProcessor:
             return events
 
         # Merge valid candidates from Cut A & Cut B (W-Merger: deduplicate overlapping detections)
-        raw_pool: List[dict] = [{**c, "src": "A"} for c in res_a["valid_cands"]]
+        raw_pool: List[dict] = [{**c, "src": "A", "merged_srcs": {"A"}} for c in res_a["valid_cands"]]
         if res_b is not None and res_b["chatter_reason"] is None:
-            raw_pool.extend({**c, "src": "B"} for c in res_b["valid_cands"])
+            raw_pool.extend({**c, "src": "B", "merged_srcs": {"B"}} for c in res_b["valid_cands"])
         raw_pool.sort(key=lambda c: (c["abs_mid"], 0 if c["src"] == "A" else 1))
 
         merged_cands: List[dict] = []
         for c in raw_pool:
             matched_idx: Optional[int] = None
             for mi, ex in enumerate(merged_cands):
+                # Strict 1-to-1 matching across Cut A & Cut B: never let one cluster absorb >1 token from the same source!
+                if c["src"] in ex["merged_srcs"]:
+                    continue
                 mid_diff = abs(c["abs_mid"] - ex["abs_mid"])
-                cross_src = c["src"] != ex["src"]
                 no_valley = not self._has_energy_valley_between(min(ex["abs_mid"], c["abs_mid"]), max(ex["abs_mid"], c["abs_mid"]))
                 if c["card_val"] == ex["card_val"] and (
                     mid_diff <= int(SAMPLE_RATE_16K * 0.24)
-                    or (cross_src and mid_diff <= int(SAMPLE_RATE_16K * 0.42) and no_valley)
+                    or (mid_diff <= int(SAMPLE_RATE_16K * 0.42) and no_valley)
                 ):
                     matched_idx = mi
                     break
                 if (
                     c["card_val"] != ex["card_val"]
-                    and cross_src
                     and mid_diff <= int(SAMPLE_RATE_16K * 0.22)
                     and no_valley
                 ):
@@ -1909,15 +1910,19 @@ class VoiceSessionProcessor:
                 merged_cands.append(c)
             else:
                 ex = merged_cands[matched_idx]
+                combined_srcs = ex["merged_srcs"] | c["merged_srcs"]
                 same_card = c["card_val"] == ex["card_val"]
                 if same_card:
                     better_c = c if c["avg_lp"] > ex["avg_lp"] + 0.05 else ex
                     merged_cands[matched_idx] = {
                         **better_c,
+                        "merged_srcs": combined_srcs,
                         "has_distinct_prev_token": bool(ex["has_distinct_prev_token"] or c["has_distinct_prev_token"]),
                     }
                 elif c["avg_lp"] >= ex["avg_lp"] + 0.25:
-                    merged_cands[matched_idx] = c
+                    merged_cands[matched_idx] = {**c, "merged_srcs": combined_srcs}
+                else:
+                    ex["merged_srcs"] = combined_srcs
 
         # Atomic commit loop over merged W-candidates
         prev_pending = list(self._pending_stream_words)

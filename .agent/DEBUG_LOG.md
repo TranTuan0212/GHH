@@ -1,3 +1,14 @@
+## [2026-12-13] Khớp 1-Đối-1 Trong `W-Merger` Để Không Gộp Cặp Lặp Nhanh `"0 0"` (`merged_srcs`)
+- **Triệu chứng thực tế (`17:14`, chuỗi `"0 0 1 2 3 4 5"` đọc trong `~1.4s`)**:
+  - Ở chuỗi đọc nhanh cặp lặp `"không không"`, `W-Merger` ở `f194fdb` đã để 1 token `A1` ở Cut A gộp luôn cả 2 token `B1` và `B2` ở Cut B (`"B" != "A"` dù cluster `ex` đã hấp thụ `B1` từ `"B"`), làm `"0 0"` rớt mất 1 con `"0"`.
+- **Cách sửa ĐÚNG ([voice_engine.py](file:///e:/iosapp/voice-worker/voice_engine.py#L1890-L1935))**:
+  - Theo dõi tập nguồn `merged_srcs` trên mỗi cụm đã gộp trong `merged_cands`, bắt buộc `if c["src"] in ex["merged_srcs"]: continue` (khớp đúng 1-đối-1 giữa Cut A và Cut B, không bao giờ cho 1 token A nuốt 2 token B hay gộp 2 token cùng cửa sổ).
+- **KHÔNG ĐƯỢC làm lại**: Không cắt non `_find_word_acoustic_end` ở `win_end - 0.24s` khi `is_final_pause=False` hay hạ `word_advance` xuống `+160` (`+10ms`) — thử nghiệm cho thấy làm rớt đuôi `-m`/`-n` của `"năm"` (`rec_48`) và `"bốn"` (`rec_37_bon`) thành tiếng `'0'` (`"không"`) thừa.
+- **Kiểm chứng sau chỉnh sửa cuối**:
+  - `repro_0012345.py` (`1.41s`): **`6/6` `['0', '0', '2', '3', '4', '5']`** trên cả `discord` & `apple_hw`.
+  - `bench_v3_fast.py`: `rec_48`, `rec_48+FAN8dB (600Hz)`, `rec_48 0.65x`, `rec_48 0.75x` **16/16 EXACT**, `rec_45` **20/20**, `rec_32/34/36/37` **12/12**, `rec_49 (apple_hw)` **30/30**, `26 OOV` **0 FP**, `Continuous Chatter` **0/12**, `20s` phòng+thở/đập **0 FP**, `10s` quạt **0 FP**.
+  - `bench_voice_worker.py` & `test_e2e_voice_and_top3.py`: PASS.
+
 ## [2026-12-13] Kiến Trúc 2 Luồng Cắt So Le Chữ W (`Full Staggered Dual-Window W-Decoder`)
 - **Yêu cầu từ người dùng**: Chạy 2 cửa sổ cắt so le gối đầu lệch pha kiểu chữ W (`Cut A + Cut B`) để khi chữ bị cắt đứt/méo ở biên của luồng A thì nằm trọn giữa lòng luồng B (và ngược lại), hợp nhất thông minh tránh nhảy đúp.
 - **Cách triển khai ([voice_engine.py](file:///e:/iosapp/voice-worker/voice_engine.py))**:
