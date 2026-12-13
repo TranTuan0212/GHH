@@ -34,8 +34,12 @@ export const LiveFloatingKeypad: React.FC<LiveFloatingKeypadProps> = ({
   useEffect(() => {
     if (!socket || !isSyncVoice) return;
 
-    const handleRemoteCard = (data: { cardValue?: string; action?: string; roomId?: string }) => {
+    const handleRemoteCard = (data: { cardValue?: string; action?: string; roomId?: string; source?: string; senderSocketId?: string }) => {
       if (data.roomId && currentRoomId && data.roomId !== currentRoomId) {
+        return;
+      }
+      // Chống tự lặp (echo) khi chính tab Web này vừa bấm Xóa/Reset/Phím
+      if (data.senderSocketId && socket?.id && data.senderSocketId === socket.id) {
         return;
       }
 
@@ -327,7 +331,8 @@ export const LiveFloatingKeypad: React.FC<LiveFloatingKeypadProps> = ({
       socket.emit('live_remote_card', {
         cardValue: val === '0' ? '__hidden__' : val,
         action: 'ADD',
-        roomId: currentRoomId
+        roomId: currentRoomId,
+        source: 'WEB'
       });
     }
   };
@@ -339,7 +344,8 @@ export const LiveFloatingKeypad: React.FC<LiveFloatingKeypadProps> = ({
     if (socket) {
       socket.emit('live_remote_card', {
         action: 'DELETE',
-        roomId: currentRoomId
+        roomId: currentRoomId,
+        source: 'WEB'
       });
     }
   };
@@ -350,7 +356,8 @@ export const LiveFloatingKeypad: React.FC<LiveFloatingKeypadProps> = ({
     if (socket) {
       socket.emit('live_remote_card', {
         action: 'CLEAR',
-        roomId: currentRoomId
+        roomId: currentRoomId,
+        source: 'WEB'
       });
     }
   };

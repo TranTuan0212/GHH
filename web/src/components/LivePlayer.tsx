@@ -34,6 +34,7 @@ import {
   Calculator
 } from 'lucide-react';
 import { StreamSession } from '../types';
+import { LiveFloatingKeypad } from './LiveFloatingKeypad';
 
 export interface TextOverlay {
   id: string;
@@ -618,9 +619,11 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
   // Fullscreen state & ref giống YouTube
   const playerContainerRef = useRef<HTMLDivElement | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isLiveKeypadOpen, setIsLiveKeypadOpen] = useState(false);
   
   const setFullscreenState = (fs: boolean) => {
     setIsFullscreen(fs);
+    setIsLiveKeypadOpen(fs);
     onFullscreenChange?.(fs);
   };
 
@@ -3974,6 +3977,20 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
               )}
             </div>
 
+            {/* Nút Bật/Tắt Bảng Giọng nói & Bàn phím nổi (Đồng bộ 5 lá/hàng không tụ) */}
+            <button
+              type="button"
+              onClick={() => setIsLiveKeypadOpen(prev => !prev)}
+              className={`p-1.5 rounded-lg border transition-all flex items-center justify-center flex-shrink-0 cursor-pointer shadow-sm active:scale-95 ${
+                isLiveKeypadOpen
+                  ? 'bg-amber-500/25 border-amber-400 text-amber-300 ring-1 ring-amber-400'
+                  : 'bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white border-white/10'
+              }`}
+              title={isLiveKeypadOpen ? 'Ẩn Bảng Giọng nói / Phím Live' : 'Mở Bảng Giọng nói / Phím Live (Đồng bộ App Nhập)'}
+            >
+              <Calculator className="w-3.5 h-3.5" />
+            </button>
+
             {/* Nút Phóng to toàn màn hình như YouTube */}
             <button
               type="button"
@@ -4114,6 +4131,31 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
             </div>
           </div>
         </div>
+      )}
+
+      {/* Nút mở nhanh Bảng Giọng nói / Nhập số trên màn hình khi Fullscreen mà lỡ đóng */}
+      {isFullscreen && !isLiveKeypadOpen && (
+        <button
+          type="button"
+          onClick={() => setIsLiveKeypadOpen(true)}
+          className="absolute top-4 left-4 z-[999990] flex items-center space-x-1.5 px-3 py-1.5 rounded-xl backdrop-blur-md bg-amber-500/90 hover:bg-amber-400 text-black font-bold text-xs shadow-xl transition-all active:scale-95 border border-white/20 cursor-pointer"
+          title="Mở Bảng Giọng nói / Phím Live"
+        >
+          <Calculator className="w-4 h-4 text-black" />
+          <span>Mở Bảng Nhập</span>
+        </button>
+      )}
+
+      {/* Bảng đồng bộ Giọng nói (5 lá/hàng không tụ) & Phím bấm nổi truyền 2 chiều với App Nhập */}
+      {isLiveKeypadOpen && (
+        <LiveFloatingKeypad
+          isOpen={isLiveKeypadOpen}
+          onClose={() => setIsLiveKeypadOpen(false)}
+          socket={socket || null}
+          currentRoomId={roomId || ''}
+          roomName={roomName}
+          container={isFullscreen ? playerContainerRef.current : undefined}
+        />
       )}
 
       {/* CỤM NÚT NỔI: HẸN SLOW TỰ ĐỘNG TẠI FULLSCREEN */}

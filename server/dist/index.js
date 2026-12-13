@@ -531,8 +531,9 @@ io.on('connection', (socket) => {
         socket._viewerRoomId = undefined;
         socket._isViewer = false;
         const isAdmin = user.role === 'ADMIN';
-        // Giới hạn tối đa 2 thiết bị Web cùng mở xem và điều khiển phòng A (Chỉ Admin mới được miễn giới hạn)
-        if (!isAdmin) {
+        const isMobileApp = user.platform === 'mobile' || data?.clientType === 'APP_INPUT';
+        // Giới hạn tối đa 2 thiết bị Web cùng mở xem và điều khiển phòng A (Admin & App Nhập mobile được miễn giới hạn)
+        if (!isAdmin && !isMobileApp) {
             if (!roomViewers.has(roomId))
                 roomViewers.set(roomId, new Map());
             const viewers = roomViewers.get(roomId);
@@ -679,6 +680,7 @@ io.on('connection', (socket) => {
             action: data.action || 'ADD',
             roomId: targetRoomId,
             source: data.source || 'WEB',
+            senderSocketId: socket.id,
             timestamp: Date.now()
         });
     });

@@ -10,6 +10,7 @@ const express_1 = require("express");
 const bcryptjs_1 = __importDefault(require("bcryptjs"));
 const jsonwebtoken_1 = __importDefault(require("jsonwebtoken"));
 const db_1 = require("../db");
+const cryptoLicense_1 = require("../utils/cryptoLicense");
 exports.authRouter = (0, express_1.Router)();
 // JWT_SECRET BẮT BUỘC lấy từ biến môi trường — không fallback về giá trị mặc định.
 // Trước đây hard-code 'SLOMO_240FPS_SECRET_KEY_2026' ngay trong source: bất kỳ ai đọc được
@@ -87,19 +88,54 @@ exports.authRouter.post('/login', (req, res) => {
         return res.status(403).json({ error: 'Tài khoản đã hết hạn sử dụng (' + new Date(user.expiresAt).toLocaleDateString('vi-VN') + '). Vui lòng gia hạn!' });
     }
     let boundDevice = null;
-    if (appType === 'APP_INPUT') {
-        return res.status(400).json({
-            error: 'Cổng này không còn nhận App Nhập. Tính năng đã chuyển sang hệ thống bảo mật độc lập AceAnalytics Master.'
-        });
-    }
-    // Quản lý thiết bị di động phát Live (tối đa 1 máy)
-    const effectiveAppType = (appType === 'APP_LIVE' || platform === 'mobile') ? 'APP_LIVE' : null;
+    let licenseToken = null;
+    let voiceLicense = null;
+    // Phân loại chuẩn xác loại app: APP_LIVE (tối đa 1 máy) vs APP_INPUT (tối đa 2 máy)
+    const effectiveAppType = appType === 'APP_INPUT' ? 'APP_INPUT' :
+        (appType === 'APP_LIVE' || platform === 'mobile') ? 'APP_LIVE' : null;
     if (effectiveAppType) {
         if (!deviceUuid) {
-            return res.status(400).json({ error: 'Thiếu định danh phần cứng thiết bị phát Live (deviceUuid).' });
+            return res.status(400).json({ error: 'Thiếu định danh phần cứng thiết bị (deviceUuid).' });
         }
         try {
-            boundDevice = db_1.db.bindDevice(user.id, deviceUuid, deviceModel || 'iOS Live Device', effectiveAppType, deviceFingerprint);
+            boundDevice = db_1.db.bindDevice(user.id, deviceUuid, deviceModel || (effectiveAppType === 'APP_LIVE' ? 'iOS Live Device' : 'iOS Input Device'), effectiveAppType, deviceFingerprint);
+            // TỰ ĐỘNG SINH KEY BẢN QUYỀN GIỌNG NÓI THEO MÁY & TÀI KHOẢN KHI ĐĂNG NHẬP APP NHẬP
+            // (Chờ khách nhập Key kích hoạt trong app để mở khóa giống y Server 1)
+            if (effectiveAppType === 'APP_INPUT' && deviceFingerprint) {
+                voiceLicense = db_1.db.getVoiceLicenseByDevice(deviceFingerprint, user.id);
+                const now = new Date();
+                const userExpires = new Date(user.expiresAt);
+                const daysRemaining = Math.max(1, Math.round((userExpires.getTime() - now.getTime()) / (24 * 3600 * 1000)));
+                if (!voiceLicense) {
+                    const autoKey = (0, cryptoLicense_1.generateVoiceLicenseKey)(deviceFingerprint, daysRemaining);
+                    voiceLicense = db_1.db.createVoiceLicense({
+                        id: 'lic-' + Date.now(),
+                        deviceFingerprint,
+                        deviceModel: boundDevice.deviceModel,
+                        userId: user.id,
+                        licenseKey: autoKey,
+                        registeredAt: boundDevice.activatedAt || now.toISOString(),
+                        expiresAt: user.expiresAt,
+                        isLifetime: false,
+                        isUsed: false, // Chờ khách nhập key để mở giọng nói
+                        activatedAt: undefined
+                    });
+                    boundDevice.voiceKey = autoKey;
+                    boundDevice.voiceUnlocked = false;
+                }
+                else {
+                    boundDevice.voiceKey = voiceLicense.licenseKey;
+                    voiceLicense.expiresAt = user.expiresAt;
+                    if (voiceLicense.isUsed) {
+                        boundDevice.voiceUnlocked = true;
+                        licenseToken = (0, cryptoLicense_1.generateOfflineLicenseToken)(deviceFingerprint, voiceLicense.registeredAt, voiceLicense.expiresAt, voiceLicense.isLifetime);
+                    }
+                    else {
+                        boundDevice.voiceUnlocked = false;
+                    }
+                }
+                db_1.db.save();
+            }
         }
         catch (err) {
             return res.status(403).json({ error: err.message });
@@ -121,6 +157,13 @@ exports.authRouter.post('/login', (req, res) => {
             expiresAt: user.expiresAt,
             platform: platform || 'web',
             device: boundDevice,
+            licenseToken,
+            voiceLicense: voiceLicense ? {
+                licenseKey: voiceLicense.licenseKey,
+                registeredAt: voiceLicense.registeredAt,
+                expiresAt: voiceLicense.expiresAt,
+                isLifetime: voiceLicense.isLifetime
+            } : null
         }
     });
 });
