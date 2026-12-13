@@ -1,3 +1,10 @@
+## [2026-12-14] Thêm Chuông "Ting" Đơn & "Ting-Ting" Hoàn Tất Trên Web Server1 (`web/src/utils/cardTingAudio.ts`)
+- **Yêu cầu**: Phát tiếng chuông "ting" trên Web mỗi khi đọc/nhập xong số (và "ting-ting" khi ra bảng Top 3) giống hệt App trên điện thoại.
+- **Triển khai (`server1-local` → `trantuan2/server1:main`)**:
+  1. `web/src/utils/cardTingAudio.ts`: Tổng hợp sóng `AudioBuffer` bằng Web Audio API khớp 100% `VoiceFeedbackAudioService.swift` trên iOS — **Ting đơn (`115ms`, `1760Hz + 3520Hz`)** & **Ting-Ting đôi (`260ms`, `C6+C7 → E6+G6`)** không cần file audio ngoài, độ trễ ~0ms, tự mở khóa `AudioContext` ở tương tác đầu tiên (`pointerdown`/`touchstart`/`keydown` + 1-sample silent unlock cho iOS Safari).
+  2. `web/src/App.tsx`: Gắn `playCardTing()` vào `remote_card_received` (`action === 'ADD'`) và `playRoundCompleteTing()` vào `round_result_updated` (kèm khử trùng chữ ký `2.5s` để tránh kêu 2 lần khi App gửi song song Socket.IO + HTTP POST fallback); lưu trạng thái bật/tắt vào `localStorage` (`server1_web_ting_enabled`, mặc định `true`).
+  3. `web/src/components/LiveTop3Overlay.tsx` & `web/src/components/LivePlayer.tsx`: Thêm nút bật/tắt chuông `🔊 Ting` / `🔇 Tắt ting` trên cả thanh ngoài lẫn khung nổi Fullscreen Top 3 (bấm bật phát thử ngay 1 tiếng ting & mở khóa audio trình duyệt).
+
 ## [2026-12-14] Chống Bóp Tiếng Đọc Rời Cách Nhịp 2s Bằng Cơ Chế Song Song `DPDFNet2 + GTCRN Anti-Crush Guard` (`voice-worker/voice_engine.py`)
 - **Triệu chứng**: Khi vừa Live vừa đọc bài cách nhịp `~1.8–2.5s` ở chế độ `Discord 16k (dpdfnet2_16k)`, người dùng đọc to đều giọng như nhau nhưng vẫn có lá biến mất hoàn toàn không log (`9` lúc `00:59:44`) hoặc bị tụt còn `rms=0.0181 ("ờ")` / `0.0291 ("thôi")` (`2`).
 - **Nguyên nhân gốc đã đo trực tiếp trên 2 file giọng to thật của người dùng (`AUDIO_0`, `AUDIO_1`) tách cách nhịp `2s`**:

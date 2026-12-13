@@ -23,6 +23,12 @@ import { LiveTop3Overlay } from './components/LiveTop3Overlay';
 import { CardVisionPanel } from './components/CardVisionPanel';
 import { AdminDashboard } from './components/AdminDashboard';
 import { AlertTriangle, Columns, Square } from 'lucide-react';
+import {
+  installCardTingAutoUnlock,
+  playCardTing,
+  playRoundCompleteTing,
+  unlockCardTingAudio
+} from './utils/cardTingAudio';
 
 const RANK_VN_MAP: Record<string, string> = {
   A: 'Át', '2': 'Hai', '3': 'Ba', '4': 'Bốn', '5': 'Năm',
@@ -62,6 +68,33 @@ export const App: React.FC = () => {
   const [roundResult, setRoundResult] = useState<LiveRoundResultPayload | null>(null);
   const [voiceMicStatus, setVoiceMicStatus] = useState<VoiceMicStatusPayload | null>(null);
   const [appInputConnected, setAppInputConnected] = useState<boolean>(false);
+  const [tingEnabled, setTingEnabled] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('server1_web_ting_enabled') !== 'false';
+    } catch {
+      return true;
+    }
+  });
+  const tingEnabledRef = useRef<boolean>(tingEnabled);
+  tingEnabledRef.current = tingEnabled;
+  const lastRoundSoundRef = useRef<{ sig: string; at: number }>({ sig: '', at: 0 });
+
+  useEffect(() => installCardTingAutoUnlock(), []);
+
+  const handleToggleTing = useCallback(() => {
+    setTingEnabled((prev) => {
+      const next = !prev;
+      tingEnabledRef.current = next;
+      try {
+        localStorage.setItem('server1_web_ting_enabled', String(next));
+      } catch {}
+      if (next) {
+        unlockCardTingAudio();
+        playCardTing();
+      }
+      return next;
+    });
+  }, []);
 
   // 🧪 Chế độ Thử nghiệm AI (ẩn hoàn toàn AI cho tới khi nhập đúng mật khẩu ở Backend)
   const [aiLabToken, setAiLabToken] = useState<string | null>(() => {
@@ -900,11 +933,15 @@ export const App: React.FC = () => {
       if (action === 'ADD' && data?.cardValue) {
         const val = data.cardValue === '__hidden__' ? '0' : String(data.cardValue);
         setLiveCards((prev) => [...prev, val].slice(-120));
+        if (tingEnabledRef.current) {
+          playCardTing();
+        }
       } else if (action === 'DELETE') {
         setLiveCards((prev) => prev.slice(0, -1));
       } else if (action === 'CLEAR') {
         setLiveCards([]);
         setRoundResult(null);
+        lastRoundSoundRef.current = { sig: '', at: 0 };
       }
     });
 
@@ -912,16 +949,29 @@ export const App: React.FC = () => {
       if (data?.roomId && currentRoomIdRef.current && data.roomId !== currentRoomIdRef.current) return;
       setLiveCards([]);
       setRoundResult(null);
+      lastRoundSoundRef.current = { sig: '', at: 0 };
     });
 
     newSocket.on('round_result_updated', (data: LiveRoundResultPayload) => {
       if (data?.roomId && currentRoomIdRef.current && data.roomId !== currentRoomIdRef.current) return;
       setRoundResult(data);
+      if (tingEnabledRef.current && Array.isArray(data?.topPlayers) && data.topPlayers.length > 0) {
+        const sig = `${data.gameType || ''}|${data.showdownSummary || ''}|${data.topPlayers
+          .map((p) => `${p.name}:${p.resultTitle}:${(p.cards || []).join(',')}`)
+          .join(';')}`;
+        const now = Date.now();
+        // Chống kêu lặp 2 lần khi App gửi song song cả Socket.IO lẫn HTTP POST fallback
+        if (sig !== lastRoundSoundRef.current.sig || now - lastRoundSoundRef.current.at > 2500) {
+          lastRoundSoundRef.current = { sig, at: now };
+          playRoundCompleteTing();
+        }
+      }
     });
 
     newSocket.on('round_result_cleared', (data?: { roomId?: string }) => {
       if (data?.roomId && currentRoomIdRef.current && data.roomId !== currentRoomIdRef.current) return;
       setRoundResult(null);
+      lastRoundSoundRef.current = { sig: '', at: 0 };
     });
 
     newSocket.on('voice_mic_status', (data: VoiceMicStatusPayload) => {
@@ -1300,6 +1350,8 @@ export const App: React.FC = () => {
                   liveCards={liveCards}
                   roundResult={roundResult}
                   voiceMicStatus={voiceMicStatus}
+                  tingEnabled={tingEnabled}
+                  onToggleTing={handleToggleTing}
                 />
                 {!isVideoFullscreen && (
                   <div className="mt-2.5">
@@ -1309,6 +1361,8 @@ export const App: React.FC = () => {
                       roundResult={roundResult}
                       voiceMicStatus={voiceMicStatus}
                       appInputConnected={appInputConnected}
+                      tingEnabled={tingEnabled}
+                      onToggleTing={handleToggleTing}
                       onUndoCard={() => {
                         const targetRoom = currentRoomIdRef.current || currentRoomId;
                         if (socket) {

@@ -111,6 +111,8 @@ interface LivePlayerProps {
   liveCards?: string[];
   roundResult?: LiveRoundResultPayload | null;
   voiceMicStatus?: VoiceMicStatusPayload | null;
+  tingEnabled?: boolean;
+  onToggleTing?: () => void;
 }
 
 export const LivePlayer: React.FC<LivePlayerProps> = ({
@@ -129,6 +131,8 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
   liveCards,
   roundResult = null,
   voiceMicStatus = null,
+  tingEnabled = true,
+  onToggleTing,
 }) => {
   const liveVideoRef = useRef<HTMLVideoElement | null>(null);
   const replayVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -5873,6 +5877,8 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
             liveCards={liveCards || []}
             roundResult={roundResult || null}
             voiceMicStatus={voiceMicStatus || null}
+            tingEnabled={tingEnabled}
+            onToggleTing={onToggleTing}
             container={playerContainerRef.current}
           />
         </>

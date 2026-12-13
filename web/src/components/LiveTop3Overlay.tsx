@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
-import { Mic, MicOff, Delete, RotateCcw, X, ChevronDown, ChevronUp } from 'lucide-react';
+import { Mic, MicOff, Delete, RotateCcw, X, ChevronDown, ChevronUp, Volume2, VolumeX } from 'lucide-react';
 import { LiveRoundResultPayload, VoiceMicStatusPayload } from '../types';
 
 interface LiveTop3OverlayProps {
@@ -9,6 +9,8 @@ interface LiveTop3OverlayProps {
   roundResult: LiveRoundResultPayload | null;
   voiceMicStatus: VoiceMicStatusPayload | null;
   appInputConnected?: boolean;
+  tingEnabled?: boolean;
+  onToggleTing?: () => void;
   onUndoCard?: () => void;
   onResetRound?: () => void;
   onClearResult?: () => void;
@@ -95,6 +97,8 @@ export const LiveTop3Overlay: React.FC<LiveTop3OverlayProps> = ({
   roundResult,
   voiceMicStatus,
   appInputConnected = false,
+  tingEnabled = true,
+  onToggleTing,
   onUndoCard,
   onResetRound,
   onClearResult,
@@ -140,6 +144,20 @@ export const LiveTop3Overlay: React.FC<LiveTop3OverlayProps> = ({
             TOP 3
           </span>
           <div className="flex items-center gap-1 flex-shrink-0">
+            {onToggleTing && (
+              <button
+                type="button"
+                onClick={onToggleTing}
+                className={`w-5 h-5 rounded flex items-center justify-center ${
+                  tingEnabled
+                    ? 'bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30'
+                    : 'bg-slate-800 text-slate-400 hover:bg-slate-700'
+                }`}
+                title={tingEnabled ? 'Đang bật tiếng Ting (bấm để tắt)' : 'Đang tắt tiếng Ting (bấm để bật)'}
+              >
+                {tingEnabled ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setIsCollapsed((v) => !v)}
@@ -238,6 +256,21 @@ export const LiveTop3Overlay: React.FC<LiveTop3OverlayProps> = ({
         </div>
 
         <div className="flex items-center gap-1.5">
+          {onToggleTing && (
+            <button
+              type="button"
+              onClick={onToggleTing}
+              className={`px-2 py-1 rounded-lg border text-[11px] font-bold inline-flex items-center gap-1 transition-colors ${
+                tingEnabled
+                  ? 'bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-400/50 text-emerald-300'
+                  : 'bg-slate-800/90 hover:bg-slate-700/90 border-white/15 text-slate-400'
+              }`}
+              title={tingEnabled ? 'Đang bật chuông Ting khi vào số & ra Top 3 (bấm để tắt)' : 'Đang tắt tiếng Ting (bấm để bật & nghe thử)'}
+            >
+              {tingEnabled ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
+              <span>{tingEnabled ? 'Ting' : 'Tắt ting'}</span>
+            </button>
+          )}
           {liveCards.length > 0 && onUndoCard && (
             <button
               type="button"
