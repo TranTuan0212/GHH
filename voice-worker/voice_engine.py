@@ -1209,6 +1209,46 @@ class VoiceSessionProcessor:
             return False
         return float(np.min(frms)) <= max(bg_floor * 2.4, ref_pk * 0.25)
 
+    def _find_acoustic_bursts(self, start_abs: int, end_abs: int) -> List[Tuple[int, int]]:
+        """
+        Detect distinct spoken syllable bursts (energy peak + >=30ms inter-syllable dip)
+        on `_clean_ring` (100% denoised even under heavy 8-12dB fan noise).
+        """
+        seg = self._slice_abs(self._clean_ring, start_abs, end_abs)
+        nf = len(seg) // HOP_SIZE
+        if nf < 10:
+            return []
+        frames = seg[: nf * HOP_SIZE].reshape(nf, HOP_SIZE)
+        frm = np.sqrt(np.mean(frames * frames, axis=1))
+        sm = np.convolve(frm, np.array([0.25, 0.5, 0.25], dtype=np.float32), mode="same")
+        pk_all = float(np.max(sm))
+        bg = max(self._bg_clean_rms, 0.001)
+        on_th = max(bg * 3.0, pk_all * 0.14, 0.012)
+        off_th = max(bg * 2.0, pk_all * 0.06, 0.006)
+        bursts: List[Tuple[int, int]] = []
+        in_b = False
+        s0 = 0
+        quiet = 0
+        for i in range(nf):
+            v = float(sm[i])
+            if not in_b and v >= on_th:
+                in_b = True
+                s0 = max(0, i - 3)
+                quiet = 0
+            elif in_b:
+                if v < off_th:
+                    quiet += 1
+                    if quiet >= 3:
+                        e = min(nf, i + 1)
+                        if e - s0 >= 10:
+                            bursts.append((start_abs + s0 * HOP_SIZE, start_abs + e * HOP_SIZE))
+                        in_b = False
+                else:
+                    quiet = 0
+        if in_b and nf - s0 >= 10:
+            bursts.append((start_abs + s0 * HOP_SIZE, start_abs + nf * HOP_SIZE))
+        return bursts
+
     def _emit_card(
         self,
         card_value: str,
@@ -1467,7 +1507,8 @@ class VoiceSessionProcessor:
             )
             if idx == 0:
                 w_lo = max(self._ring_base_sample, prev_end_guard + 160, abs_start - 640)
-                w_hi = min(win_end, abs_end + 1600)
+                fwd_cap0 = (next_abs_s - 320) if (next_abs_s is not None and next_abs_s > abs_start + 480) else win_end
+                w_hi = min(win_end, fwd_cap0, abs_end + 1600)
             else:
                 w_lo = max(self._ring_base_sample, prev_end_guard + 160, abs_start - 960)
                 fwd_cap = (next_abs_s - 320) if (next_abs_s is not None and next_abs_s > abs_end + 480) else win_end
@@ -1481,6 +1522,20 @@ class VoiceSessionProcessor:
             if w_pk < eff_min_pk or w_room_snr < 1.65:
                 if is_old_token:
                     consume_cands.append(word_advance)
+                continue
+            # In Cut B starting right at `_committed_until_sample`, a token0 squeezed into <= 150ms
+            # before words[1] with only faint decaying-coda energy (< 0.05) is a clipped coda ghost
+            # from the already-committed word (e.g. R04 tail of "bốn" -> "một"), NEVER a real rapid word!
+            if (
+                idx == 0
+                and wsp.start_sec <= 0.02
+                and not allow_context_lookback
+                and self._last_emitted_end_sample > 0
+                and win_start <= self._committed_until_sample
+                and len(dec.words) > 1
+                and dec.words[1].start_sec <= 0.15
+                and w_pk < 0.05
+            ):
                 continue
             is_faint = w_pk < sens.live_faint_peak_rms
             if is_faint and w_room_snr < sens.live_min_raw_room_snr:
@@ -1644,8 +1699,17 @@ class VoiceSessionProcessor:
 
             has_distinct_prev_in_win = False
             if idx > 0 and _resolve_word_card(idx - 1) == card_val:
-                prev_win_mid = win_start + int((dec.words[idx - 1].start_sec + dec.words[idx - 1].end_sec) * 0.5 * SAMPLE_RATE_16K)
-                has_distinct_prev_in_win = abs(abs_mid - prev_win_mid) <= int(SAMPLE_RATE_16K * 0.34)
+                if idx == 1 and dec.words[0].start_sec <= 0.02:
+                    # Zipformer raw timestamp for words[0] is 0.00s; use its true mid position!
+                    if valid_cands and valid_cands[-1]["card_val"] == card_val:
+                        prev_win_mid = valid_cands[-1]["abs_mid"]
+                    elif self._last_emitted_word_info is not None and self._last_emitted_word_info[0] == card_val:
+                        prev_win_mid = self._last_emitted_word_info[1]
+                    else:
+                        prev_win_mid = max(win_start, self._speech_start_sample)
+                else:
+                    prev_win_mid = win_start + int((dec.words[idx - 1].start_sec + dec.words[idx - 1].end_sec) * 0.5 * SAMPLE_RATE_16K)
+                has_distinct_prev_in_win = abs(abs_mid - prev_win_mid) <= int(SAMPLE_RATE_16K * 0.40)
 
             valid_cands.append({
                 "word": wsp.word,
@@ -1692,17 +1756,19 @@ class VoiceSessionProcessor:
         )
         if has_recent_context:
             frontier = max(self._committed_until_sample, self._speech_start_sample)
+            # Keep ~1.35s rolling context behind frontier (covers slow 0.65x speech while NEVER
+            # pinning to `_speech_start_sample` 3.6s ago which poisons Zipformer LM on R04/H04!)
             win_start_a = max(
                 self._ring_base_sample,
-                min(self._speech_start_sample, frontier - int(SAMPLE_RATE_16K * 1.4)),
-                win_end - int(SAMPLE_RATE_16K * 3.6),
+                frontier - int(SAMPLE_RATE_16K * 1.35),
+                win_end - int(SAMPLE_RATE_16K * 2.4),
             )
         else:
             win_start_a = max(
                 self._ring_base_sample,
                 self._committed_until_sample,
                 self._speech_start_sample - int(SAMPLE_RATE_16K * 0.08),
-                win_end - int(SAMPLE_RATE_16K * 3.6),
+                win_end - int(SAMPLE_RATE_16K * 2.6),
             )
 
         seg_clean = self._slice_abs(self._clean_ring, win_start_a, win_end)
@@ -2089,8 +2155,10 @@ class VoiceSessionProcessor:
                     best_diff = mid_diff
                 elif (
                     c["card_val"] != ex["card_val"]
-                    and mid_diff <= int(SAMPLE_RATE_16K * 0.22)
-                    and no_valley
+                    and (
+                        mid_diff <= int(SAMPLE_RATE_16K * 0.14)
+                        or (mid_diff <= int(SAMPLE_RATE_16K * 0.22) and no_valley)
+                    )
                 ):
                     matched_idx = mi
                     best_diff = mid_diff
@@ -2108,13 +2176,236 @@ class VoiceSessionProcessor:
                         "merged_srcs": combined_srcs,
                         "has_distinct_prev_token": bool(ex["has_distinct_prev_token"] or c["has_distinct_prev_token"]),
                     }
-                elif c["avg_lp"] >= ex["avg_lp"] + 0.25:
-                    merged_cands[matched_idx] = {**c, "merged_srcs": combined_srcs}
                 else:
-                    ex["merged_srcs"] = combined_srcs
+                    # Cut A & Cut B disagree on card identity at the same syllable (e.g. A='một' vs B='bốn').
+                    # Run a crisp 1-word isolated tie-breaker on this exact burst so stale context never wins!
+                    winner = None
+                    asr_ring_tb = self._raw_ring if use_raw_primary else self._clean_ring
+                    tb_lo = max(
+                        self._ring_base_sample,
+                        self._last_emitted_end_sample + 160,
+                        min(ex["abs_start"], c["abs_start"]) - 1280,
+                    )
+                    tb_hi = min(win_end, max(ex["acoustic_end"], c["acoustic_end"]) + 960)
+                    next_starts = [
+                        rp["abs_start"]
+                        for rp in raw_pool
+                        if rp["abs_mid"] > max(ex["abs_mid"], c["abs_mid"]) + int(SAMPLE_RATE_16K * 0.16)
+                    ]
+                    if next_starts:
+                        tb_hi = min(tb_hi, min(next_starts) - 320)
+                    tb_seg = self._slice_abs(asr_ring_tb, tb_lo, tb_hi)
+                    if len(tb_seg) >= int(SAMPLE_RATE_16K * 0.12):
+                        tb_dec = self.models.decode_words_with_timestamps(
+                            tb_seg,
+                            pad_count=960,
+                            max_gain=sens.zip_max_decode_gain,
+                        )
+                        if len(tb_dec.words) == 1:
+                            tb_w = tb_dec.words[0]
+                            tb_card = active_word_map.get(tb_w.word)
+                            if (not tb_w.has_log_prob) or tb_w.avg_log_prob >= -1.20:
+                                if tb_card == c["card_val"]:
+                                    winner = c
+                                elif tb_card == ex["card_val"]:
+                                    winner = ex
+                    if winner is c or (winner is None and c["avg_lp"] >= ex["avg_lp"] + 0.25):
+                        merged_cands[matched_idx] = {**c, "merged_srcs": combined_srcs}
+                    else:
+                        ex["merged_srcs"] = combined_srcs
+
+        # Secondary Cut-B head conflict tie-breaker:
+        # Even when Cut B's first word was held by stable_cutoff_sec (so not in valid_cands yet),
+        # if Cut B's dec_words[0] is a DIFFERENT valid card from Cut A's candidate at win_start_b
+        # (e.g. R04: A='một' vs B='bốn'), run the 1-word isolated tie-breaker right now!
+        if (
+            res_b is not None
+            and res_b["chatter_reason"] is None
+            and len(res_b["dec_words"]) >= 1
+            and win_start_b is not None
+        ):
+            b0_w = res_b["dec_words"][0]
+            b0_card = active_word_map.get(b0_w.word)
+            if b0_card is not None and b0_w.word not in SOLO_CHATTER_PRONE_WORDS:
+                asr_ring_tb2 = self._raw_ring if use_raw_primary else self._clean_ring
+                for mi, mc in enumerate(merged_cands):
+                    if (
+                        "B" not in mc["merged_srcs"]
+                        and mc["card_val"] != b0_card
+                        and abs(mc["abs_mid"] - win_start_b) <= int(SAMPLE_RATE_16K * 0.30)
+                    ):
+                        tb_lo = max(self._ring_base_sample, self._last_emitted_end_sample + 160, mc["abs_start"] - 1280)
+                        tb_hi = min(win_end, mc["acoustic_end"] + 960)
+                        if mi + 1 < len(merged_cands):
+                            tb_hi = min(tb_hi, merged_cands[mi + 1]["abs_start"] - 320)
+                        tb_seg = self._slice_abs(asr_ring_tb2, tb_lo, tb_hi)
+                        if len(tb_seg) >= int(SAMPLE_RATE_16K * 0.12):
+                            tb_dec = self.models.decode_words_with_timestamps(
+                                tb_seg,
+                                pad_count=960,
+                                max_gain=sens.zip_max_decode_gain,
+                            )
+                            if len(tb_dec.words) == 1:
+                                tb_w = tb_dec.words[0]
+                                if active_word_map.get(tb_w.word) == b0_card and ((not tb_w.has_log_prob) or tb_w.avg_log_prob >= -1.20):
+                                    merged_cands[mi] = {
+                                        **mc,
+                                        "word": tb_w.word,
+                                        "card_val": b0_card,
+                                        "avg_lp": tb_w.avg_log_prob,
+                                        "has_lp": tb_w.has_log_prob,
+                                        "is_custom_alias": tb_w.word not in CORE_CARD_WORD_MAP,
+                                    }
+                        break
+
+        # Acoustic Burst Gap & Repeat Verifier:
+        # Rescue distinct spoken syllable bursts that Zipformer LM collapsed in rapid 2x/3x repeats
+        # (e.g. "0 0 0", "K K K", "3 3 3"), skipped at utterance start under fan, or warped slightly
+        # in tone ("đầm"->"đâm", "bồi"->"bôi", "bốn"->"bộ"). Strictly NEVER runs on chatter/OOV utterances!
+        prev_pending = list(self._pending_stream_words)
+        in_chatter_cooldown_now = win_end < self._recent_chatter_until_sample
+        ready_commit_edge: Optional[int] = None
+        if is_final_pause:
+            ready_commit_edge = win_end
+        else:
+            for mc in merged_cands:
+                if any(
+                    p_card == mc["card_val"] and abs(mc["abs_mid"] - p_mid) <= int(SAMPLE_RATE_16K * 0.24)
+                    for p_card, p_mid in prev_pending
+                ):
+                    ready_commit_edge = mc["abs_mid"]
+                else:
+                    break
+            # Also trigger burst check BEFORE an unrescued OOV rejection advances `_committed_until_sample`
+            # mid-breath (e.g. R03_FAN8 rejecting "bộ" and burying the clean "bốn" burst!).
+            if self._breath_emitted_cards >= 1 and res_a["rejected_events"]:
+                for rej_mid, rej_adv, rej_ev in res_a["rejected_events"]:
+                    if str(rej_ev.get("reason", "")).startswith("Ngoài 14 lá"):
+                        ready_commit_edge = max(ready_commit_edge or 0, rej_adv)
+
+        if (
+            not force_isolated
+            and not in_chatter_cooldown_now
+            and ready_commit_edge is not None
+            and (self._breath_emitted_cards >= 1 or len(merged_cands) >= 1)
+            and res_a["chatter_reason"] is None
+            and (res_b is None or res_b["chatter_reason"] is None)
+        ):
+            scan_lo = max(self._ring_base_sample, self._committed_until_sample - 160, self._speech_start_sample)
+            scan_hi = win_end if is_final_pause else min(win_end - int(SAMPLE_RATE_16K * 0.24), ready_commit_edge + 160)
+            if scan_hi - scan_lo >= int(SAMPLE_RATE_16K * 0.16):
+                bursts = self._find_acoustic_bursts(scan_lo, scan_hi)
+                asr_ring_b = self._raw_ring if use_raw_primary else self._clean_ring
+                burst_rescues: List[dict] = []
+                for b_start, b_end in bursts:
+                    b_dur = b_end - b_start
+                    if b_dur < int(SAMPLE_RATE_16K * 0.10) or b_dur > int(SAMPLE_RATE_16K * 0.56):
+                        continue
+                    if (not is_final_pause) and b_end > ready_commit_edge + 160:
+                        continue
+                    b_mid = (b_start + b_end) // 2
+                    # Must sit strictly AFTER previously emitted word (never rescue a decaying tail
+                    # that was already active at frame 0 of scan_lo right after `_last_emitted_end_sample`!)
+                    if self._last_emitted_end_sample > 0 and (b_start <= scan_lo + 160 or b_start < self._last_emitted_end_sample + 320):
+                        continue
+                    if self._last_emitted_word_info is not None:
+                        prev_mid_e = self._last_emitted_word_info[1]
+                        if abs(b_mid - prev_mid_e) < int(SAMPLE_RATE_16K * 0.18):
+                            continue
+                        if not self._has_energy_valley_between(min(prev_mid_e, b_mid), max(prev_mid_e, b_mid), use_raw_ring=use_raw_primary):
+                            continue
+                    # Must NOT overlap ANY already-detected candidate in merged_cands or burst_rescues.
+                    # Handle stretched idx==0 spans (> 0.52s) strictly by center containment so they
+                    # never swallow earlier/later distinct repeat bursts (e.g. "0 0 0" or R09 "3 5").
+                    covered = False
+                    for ec in merged_cands + burst_rescues:
+                        ec_span = ec["acoustic_end"] - ec["abs_start"]
+                        if ec_span > int(SAMPLE_RATE_16K * 0.52):
+                            if b_start <= ec["abs_mid"] <= b_end - 320:
+                                covered = True
+                                break
+                        else:
+                            if b_start - 320 <= ec["abs_mid"] <= b_end + 320:
+                                covered = True
+                                break
+                            if not (b_end - 480 <= ec["abs_start"] or b_start + 480 >= ec["acoustic_end"]):
+                                covered = True
+                                break
+                        if abs(b_mid - ec["abs_mid"]) < int(SAMPLE_RATE_16K * 0.16) and not self._has_energy_valley_between(
+                            min(b_mid, ec["abs_mid"]), max(b_mid, ec["abs_mid"]), use_raw_ring=use_raw_primary
+                        ):
+                            covered = True
+                            break
+                    if covered:
+                        continue
+
+                    b_clean = self._slice_abs(self._clean_ring, b_start, b_end)
+                    b_raw = self._slice_abs(self._raw_ring, b_start, b_end)
+                    b_pk = self._peak_rms(b_clean)
+                    b_snr = self._peak_rms(b_raw) / bg_raw
+                    if b_pk < max(eff_min_pk, 0.022) or b_snr < max(sens.live_min_raw_room_snr, 3.0):
+                        continue
+
+                    if has_owner_vp:
+                        o_slice = self._slice_abs(self._clean_ring, max(self._ring_base_sample, b_start - 1600), min(win_end, b_end + 1600))
+                        active, allowed, _, _, _ = self.models.evaluate_owner_match(self.room_id, o_slice, sens)
+                        if active and not allowed:
+                            continue
+
+                    pad_b = 480
+                    b_dec_seg = self._slice_abs(asr_ring_b, max(self._ring_base_sample, b_start - pad_b), min(win_end, b_end + pad_b))
+                    if len(b_dec_seg) < int(SAMPLE_RATE_16K * 0.12):
+                        continue
+                    b_dec = self.models.decode_words_with_timestamps(
+                        b_dec_seg,
+                        pad_count=960,
+                        max_gain=sens.zip_max_decode_gain,
+                    )
+                    bw = b_dec.words[0] if len(b_dec.words) == 1 else None
+                    bw_card = active_word_map.get(bw.word) if bw is not None else None
+                    # If DPDFNet2 warped this single burst to OOV under moderate fan, try raw cross-check
+                    if bw_card is None and can_raw_crosscheck:
+                        b_raw_seg = self._slice_abs(self._raw_ring, max(self._ring_base_sample, b_start - pad_b), min(win_end, b_end + pad_b))
+                        if len(b_raw_seg) >= int(SAMPLE_RATE_16K * 0.12):
+                            b_dec_r = self.models.decode_words_with_timestamps(
+                                b_raw_seg,
+                                pad_count=960,
+                                max_gain=sens.zip_max_decode_gain,
+                            )
+                            if len(b_dec_r.words) == 1:
+                                bw = b_dec_r.words[0]
+                                bw_card = active_word_map.get(bw.word)
+                    if (
+                        bw is None
+                        or bw_card is None
+                        or bw.word in SOLO_CHATTER_PRONE_WORDS
+                        or (bw.has_log_prob and bw.avg_log_prob < -1.25)
+                    ):
+                        continue
+
+                    burst_rescues.append({
+                        "word": bw.word,
+                        "card_val": bw_card,
+                        "abs_start": b_start,
+                        "abs_end": b_end,
+                        "abs_mid": b_mid,
+                        "acoustic_end": b_end,
+                        "word_advance": b_end + 320,
+                        "avg_lp": bw.avg_log_prob,
+                        "has_lp": bw.has_log_prob,
+                        "w_pk": b_pk,
+                        "dec_ms": b_dec.elapsed_ms,
+                        "is_custom_alias": bw.word not in CORE_CARD_WORD_MAP,
+                        "has_distinct_prev_token": True,
+                        "burst_rescued": True,
+                        "src": "G",
+                        "merged_srcs": {"G"},
+                    })
+                if burst_rescues:
+                    merged_cands.extend(burst_rescues)
+                    merged_cands.sort(key=lambda x: x["abs_mid"])
 
         # Atomic commit loop over merged W-candidates
-        prev_pending = list(self._pending_stream_words)
         next_pending: List[Tuple[str, int]] = []
         max_committed_abs = self._committed_until_sample
         emitted_any = False
@@ -2133,14 +2424,15 @@ class VoiceSessionProcessor:
                     # Preserve strict chronological order: never jump ahead and bury a pending earlier word!
                     next_pending.append((card_val, abs_mid))
                     continue
-                matched_prev = any(
-                    p_card == card_val and abs(abs_mid - p_mid) <= int(SAMPLE_RATE_16K * 0.24)
-                    for p_card, p_mid in prev_pending
-                )
-                if not matched_prev:
-                    next_pending.append((card_val, abs_mid))
-                    stream_blocked_by_pending = True
-                    continue
+                if not c.get("burst_rescued", False):
+                    matched_prev = any(
+                        p_card == card_val and abs(abs_mid - p_mid) <= int(SAMPLE_RATE_16K * 0.24)
+                        for p_card, p_mid in prev_pending
+                    )
+                    if not matched_prev:
+                        next_pending.append((card_val, abs_mid))
+                        stream_blocked_by_pending = True
+                        continue
 
             if prior_emitted_info is not None:
                 prev_val, prev_mid = prior_emitted_info

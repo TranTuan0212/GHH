@@ -1,3 +1,33 @@
+## [2026-12-13] Đạt 10/10 (40/40 Ván = 480/480 Lá = 100%) Bằng Ngữ Cảnh Trượt 1.35s + Trọng Tài Phân Xử Xung Đột A/B + Cứu Cụm Âm Tiết Lặp/Trống
+- **Triệu chứng trước sửa**: Trên bộ 20 ván 12 lá (`GAP=120ms`), `discord` bộ lặp còn `6/10`, `apple_hw` bộ lặp `8/10`, bộ random `9/10` (`R04`: `7 4 -> 7 A`, `H04`: `2 J Q -> 2 4 Q`, `H02`: `0 0 0 -> 0`, `H07`: `3 3 3 -> 3 3` & `0 0 -> 0`, `H09`: `4 -> "bộ"`), và bộ quạt ồn `8–12 dB` còn `6/10`.
+- **Nguyên nhân gốc đã truy vết trực tiếp (`diag_misses_deep.py`, `diag_10of10.py`, `diag_5bugs.py`, `diag_2dups.py`)**:
+  1. `win_start_a` dùng `min(self._speech_start_sample, frontier - 1.4s)` ghim cửa sổ về đầu hơi (`3.6s` trước), khiến Zipformer mang theo 8 lá cũ (`"bảy một"` ở 2s trước) làm méo `"bảy bốn"` thành `"bảy một"` (`R04`) và kéo `"bồi"` thành `"bốn"` (`H04`).
+  2. Khi `Cut A` & `Cut B` bất đồng lá bài tại cùng vị trí (`mid_diff <= 140ms`, hoặc `Cut B` `dec_words[0]` khác lá với `Cut A`), `W-Merger` ưu tiên `Cut A` thay vì cắt rời 1 tiếng phân xử.
+  3. Tại `idx == 1`, `has_distinct_prev_in_win` lấy mốc thô `0.00s` của `dec.words[0]` thay vì tâm thật (`0.63s`) → luôn ra `False`, khiến bộ chống đúp nuốt lá lặp thứ 2 ở đầu dãy (`3 3 3`, `0 0 0`).
+  4. Zipformer LM trên cửa sổ dài tự gộp cụm lặp 3 lá giống nhau (`0 0 0`, `K K K`) và đôi khi méo 1 từ (`"bộ"`, `"đâm"`, `"bôi"`) dù trong waveform tồn tại cụm âm tiết tách biệt hoàn toàn (`diag_10of10.py` giải mã riêng từng cụm cho `8/8` đạt `12/12`!).
+  5. `idx == 0` trong `_eval_window` chưa chặn `w_hi` theo `next_abs_s - 320` nên token ảo ở khoảng lặng `<= 150ms` trước từ kế tiếp (`Cut B` đuôi `"bốn"`) mượn nhầm năng lượng từ `"ca"` kế tiếp (`R04`).
+- **Cách sửa ĐÚNG ([voice_engine.py](file:///e:/iosapp/voice-worker/voice_engine.py))**:
+  1. **Ngữ cảnh trượt `1.35s` trước `frontier`** (bỏ `min(_speech_start_sample, ...)`, giới hạn tối đa `win_end - 2.4s`): vừa đủ phủ giọng đọc chậm kéo giãn `rec_48 0.65x` (khác `0.90s` từng làm rớt `0.65x` xuống `14/16`!), vừa cắt đứt hoàn toàn tình trạng bài cũ 3s trước làm nhiễu chú ý.
+  2. **Sửa `has_distinct_prev_in_win` cho `idx == 1`**: dùng tâm thật của `valid_cands[-1]` / `_last_emitted_word_info` thay vì `0.00s`.
+  3. **Trọng tài cắt rời 1 tiếng (`Isolated Conflict Tie-Breaker`)**: khi `Cut A` & `Cut B` ra 2 lá khác nhau trong `<= 140ms` (hoặc `<= 220ms` không thung lũng), hay khi `Cut B` `dec_words[0]` khác lá với `Cut A` ngay tại `win_start_b`, cắt đúng 1 cụm âm tiết đó giải mã độc lập để phân xử chọn lá thật.
+  4. **Cứu cụm âm tiết lặp/trống theo biên độ (`_find_acoustic_bursts` + `Burst Gap Verifier`)**: chỉ chạy khi `chatter_reason is None`, không trong cooldown hội thoại, trước điểm chuẩn bị commit hoặc trước khi `Ngoài 14 lá` đẩy `comm` lên, bắt buộc `b_start > scan_lo + 160` & `b_start >= _last_emitted_end_sample + 320` (không lấy đuôi từ đã chốt!), xử lý riêng cụm `idx==0` bị giãn dài (`span > 0.52s`), giải mã 1 tiếng độc lập (chỉ nhận đúng 1 từ 14 lá rõ `lp >= -1.25`, không thuộc `SOLO_CHATTER_PRONE_WORDS`).
+  5. **Chặn `fwd_cap0 = next_abs_s - 320` cho `idx == 0` + chặn đuôi `Cut B` yếu (`<= 150ms`, `w_pk < 0.05`)**: xóa ca dư `'A'` ở `R04 discord` mà vẫn giữ nguyên `6/6` trên `repro_0012345 1.34s`.
+- **Đã thử và THẤT BẠI / ĐÃ ĐIỀU CHỈNH**:
+  - Rút `win_start_a` quá ngắn (`0.90s` thay vì `1.35s`): làm `rec_48 0.65x` rớt từ `16/16 → 14/16` và `2_ca_48k` từ `11 → 9` → đã nới lên `1.35s` (giữ `16/16` trên `0.65x`, `11/11` trên `2_ca_48k` VÀ `40/40 = 100%` ở `120ms`).
+  - Chặn cứng `dec.words[1].start_sec <= 0.15` ở `Cut B` không kiểm tra `w_pk`: làm rớt lá `'0'` thứ 2 trên `repro_0012345 1.34s apple_hw` (`6/7`) → đã đổi sang chỉ chặn khi `w_pk < 0.05` (trả về `6/6 exact=True`).
+- **Kiểm chứng sau chỉnh sửa cuối (đủ 6 bộ test)**:
+  - `bench_random12_repeats.py` (**`GAP=120ms` — 40 ván = 480 lá**):
+    - **10 ván lặp 2–3 lần**: `apple_hw` **`10/10 (120/120 = 100.0%)`**, `discord` **`10/10 (120/120 = 100.0%)`**!
+    - **10 ván 12 lá random**: `apple_hw` **`10/10 (120/120 = 100.0%)`**, `discord` **`10/10 (120/120 = 100.0%)`**!
+  - `bench_random12_repeats.py` (**`GAP=60ms` siêu dính `3.8s/12 lá`**):
+    - **10 ván random**: `apple_hw` **`9/10 (119/120 = 99.2%)`**, `discord` **`8/10 (118/120 = 98.3%)`**.
+    - **10 ván lặp 2–3 lần**: `discord` **`8/10 (118/120 = 98.3%)`**, `apple_hw` **`6/10 (117/120 = 97.5%)`**.
+  - `bench_random12_noisy.py` (**10 ván 12 lá random + quạt ồn thật `discord`**): `FAN 12dB` **`8/10 (118/120 = 98.3%)`**, `FAN 8dB` **`8/10 (117/120 = 97.5%)`**, **`26 OOV` ồn `0 FP`**, **`Continuous Chatter` ồn `0/12`**.
+  - `repro_0012345.py`: **6/6 tuyệt đối `7/7 exact=True`** (`1.34s`, `1.55s`, `1.80s` cả `discord` & `apple_hw`).
+  - `bench_voice_worker.py`: `rec_48 16k Discord` **16/16 (`38.6ms`)**, `rec_48 16k AppleHW` **16/16 (`38.5ms`)**, `rec_48 + FAN 8dB 16k` **16/16 (`38.1ms`)**, `rec_49 AppleHW` **30/30**, `rec_49 Discord` tăng **`28/30 → 29/30` (`39.5ms`)**, `10s FAN=0 FP`, `10s SILENCE=0 FP`.
+  - `bench_v3_fast.py`: `rec_48` / `+FAN8dB` / `0.65x` / `0.75x` **16/16 EXACT**, `rec_45` **20/20**, `rec_32/34/36/37` **12/12**, `2_ca_48k` **11/11 `K`**, **`26 OOV` `0 FP`**, **`Continuous Chatter` `0/12`**, **`20s` phòng+thở/đập `0 FP`**, **`10s` quạt `0 FP`**.
+  - `test_e2e_voice_and_top3.py`: **PASSED 100%** (WS + Aliases + Probe Mode).
+
 ## [2026-12-13] Chống Méo Âm Gió `DPDFNet2` Bằng Định Tuyến `Clean/Raw` Theo SNR + Bù Trễ FIFO `0ms` + Đối Chiếu Âm Gốc (`Smart Raw Cross-Check`)
 - **Triệu chứng thực tế**: Khi bật lọc ồn Discord (`dpdfnet2_16k`), nhiều lá chứa âm gió/bật nhẹ bị méo sang từ OOV ngay cả trong phòng sạch (`"sáu"` → `"cháu"/"chấu"`, `"không"` → `"công"`, `"bốn"` → `"bộ"`, `"ca"` trong `2_ca_48k` → `"ba"`), và `rec_48 + FAN 8dB 16k` bị rớt `14/16`.
 - **Nguyên nhân gốc đã đo bằng bằng chứng (`diag_distortion.py`, `diag_lag_blend.py`)**:
