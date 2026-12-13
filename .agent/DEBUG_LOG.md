@@ -1,3 +1,18 @@
+## [2026-12-13] Vá 3 Lỗi Mất Số Trên Chuỗi Đọc Siêu Nhanh `0 0 1 2 3 4 5` (`dpdfnet2_16k` & `apple_hw`)
+- **Triệu chứng thực tế**: Thử trọn bộ 7 lá thật `0 0 1 2 3 4 5` (`"không không một hai ba bốn năm"`) ở `1.34–1.80s` trên `dpdfnet2_16k` bị mất 2nd `'0'` và `'2'` (`"hai"`) y hệt log `17:14` (`5/7: ['0', 'A', '3', '4', '5']`), dù `apple_hw` đạt `7/7`.
+- **Nguyên nhân gốc đã truy vết trực tiếp (`trace_discord_0012345.py`)**:
+  1. **Chốt nhảy cóc đè chữ đang chờ (Out-of-order stream commit)**: Trong vòng `for c in merged_cands`, khi `"hai"` (`1.36s`) chưa qua đủ 2 nhịp (`matched_prev=False`) đi vào `next_pending`, code lại `continue` sang chốt luôn `"ba"` (`1.60s`), đẩy `_committed_until_sample` nhảy lên `1.84s` lấp chết `"hai"` vĩnh viễn!
+  2. **Ghép tham lam phần tử đầu tiên trong `W-Merger`**: Khi `Cut A` có `('không', 0.55)` & `('không', 0.72)` còn `Cut B` có `('không', 0.73)`, vòng lặp chọn `break` khớp `0.73` vào `0.55` (`diff=180ms`) thay vì `0.72` (`diff=10ms`), kéo `A0` đè lên `0.73` rồi đụng trùng `<100ms` với `A1 (0.72)` làm mất 1 con `'0'`.
+  3. **`word_advance` lố vào đầu chữ tiếp theo đã biết (`next_abs_s`)**: Khi `"một"` (`0.96s`) có `next_abs_s = 1.16s` (`"hai"`), `_find_word_acoustic_end` đã dừng ở `1.13s`, nhưng `word_advance = acoustic_end + 480` (`+30ms`) lại cộng đè lên đúng `1.16s`, khiến `min_mid` (`1.185s`) nuốt `"hai"` ở `1.14s`.
+- **Cách sửa ĐÚNG ([voice_engine.py](file:///e:/iosapp/voice-worker/voice_engine.py))**:
+  1. Khóa chốt theo đúng thứ tự thời gian ở nhánh `stream` (`stream_blocked_by_pending = True`): gặp 1 từ đang chờ nhịp 2 thì dừng lại giữ cả các từ sau vào `next_pending`, tuyệt đối không chốt nhảy cóc đè `_committed_until_sample` lên chữ phía trước.
+  2. Trong `W-Merger`, chọn cụm khớp **gần nhất (`argmin mid_diff`)** thay vì tham lam `break`.
+  3. Chặn `word_advance <= max(abs_end + 160, next_abs_s - 640)` **chỉ khi `next_abs_s` đã có** (vẫn giữ nguyên `+480` cho từ cuối câu khi `next_abs_s is None` để không lọt đuôi `'0'` giả ở `rec_48`/`rec_37_bon`).
+- **Kiểm chứng sau chỉnh sửa cuối**:
+  - `repro_0012345.py` (7 lá thật `0 0 1 2 3 4 5`): `1.34s` **`discord 7/7 exact=True` & `apple_hw 7/7 exact=True`**, `1.55s` `discord 6/7` & **`apple_hw 7/7 exact=True`**, `1.80s` **`discord 7/7 exact=True` & `apple_hw 7/7 exact=True`**.
+  - `bench_v3_fast.py`: `rec_48`, `rec_48+FAN8dB (600Hz)`, `rec_48 0.65x`, `rec_48 0.75x` **16/16 EXACT**, `rec_49` **`30/30` (`apple_hw`) & `28/30` (`discord`, tăng từ `27/30`)**, `rec_45` **20/20**, `rec_32/34/36/37` **12/12**, **`26 OOV` `0 FP`**, **`Continuous Chatter` `0/12`**, **`20s` phòng+thở/đập `0 FP`**, **`10s` quạt `0 FP`**.
+  - `bench_voice_worker.py` & `test_e2e_voice_and_top3.py`: **PASS 100%**.
+
 ## [2026-12-13] Khớp 1-Đối-1 Trong `W-Merger` Để Không Gộp Cặp Lặp Nhanh `"0 0"` (`merged_srcs`)
 - **Triệu chứng thực tế (`17:14`, chuỗi `"0 0 1 2 3 4 5"` đọc trong `~1.4s`)**:
   - Ở chuỗi đọc nhanh cặp lặp `"không không"`, `W-Merger` ở `f194fdb` đã để 1 token `A1` ở Cut A gộp luôn cả 2 token `B1` và `B2` ở Cut B (`"B" != "A"` dù cluster `ex` đã hấp thụ `B1` từ `"B"`), làm `"0 0"` rớt mất 1 con `"0"`.

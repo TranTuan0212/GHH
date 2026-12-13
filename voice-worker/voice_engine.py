@@ -1356,6 +1356,9 @@ class VoiceSessionProcessor:
             )
             acoustic_end = self._find_word_acoustic_end(abs_start, abs_end, win_end, next_abs_s)
             word_advance = acoustic_end + 480
+            if next_abs_s is not None and next_abs_s > abs_end + 320:
+                # Never let word_advance overshoot into the onset of a known rapid next word!
+                word_advance = min(word_advance, max(abs_end + 160, next_abs_s - 640))
 
             if wsp.word not in active_word_map:
                 if is_old_token:
@@ -1886,25 +1889,28 @@ class VoiceSessionProcessor:
         merged_cands: List[dict] = []
         for c in raw_pool:
             matched_idx: Optional[int] = None
+            best_diff = 1 << 30
             for mi, ex in enumerate(merged_cands):
-                # Strict 1-to-1 matching across Cut A & Cut B: never let one cluster absorb >1 token from the same source!
+                # Strict 1-to-1 matching across Cut A & Cut B: pick NEAREST valid match, never greedy first!
                 if c["src"] in ex["merged_srcs"]:
                     continue
                 mid_diff = abs(c["abs_mid"] - ex["abs_mid"])
+                if mid_diff >= best_diff:
+                    continue
                 no_valley = not self._has_energy_valley_between(min(ex["abs_mid"], c["abs_mid"]), max(ex["abs_mid"], c["abs_mid"]))
                 if c["card_val"] == ex["card_val"] and (
                     mid_diff <= int(SAMPLE_RATE_16K * 0.24)
                     or (mid_diff <= int(SAMPLE_RATE_16K * 0.42) and no_valley)
                 ):
                     matched_idx = mi
-                    break
-                if (
+                    best_diff = mid_diff
+                elif (
                     c["card_val"] != ex["card_val"]
                     and mid_diff <= int(SAMPLE_RATE_16K * 0.22)
                     and no_valley
                 ):
                     matched_idx = mi
-                    break
+                    best_diff = mid_diff
 
             if matched_idx is None:
                 merged_cands.append(c)
@@ -1932,6 +1938,7 @@ class VoiceSessionProcessor:
         prior_emitted_info = self._last_emitted_word_info
         rescued_or_emitted_mids: List[int] = [c["abs_mid"] for c in merged_cands]
 
+        stream_blocked_by_pending = False
         for c in merged_cands:
             card_val = c["card_val"]
             abs_mid = c["abs_mid"]
@@ -1939,12 +1946,17 @@ class VoiceSessionProcessor:
             word_advance = c["word_advance"]
 
             if not is_final_pause:
+                if stream_blocked_by_pending:
+                    # Preserve strict chronological order: never jump ahead and bury a pending earlier word!
+                    next_pending.append((card_val, abs_mid))
+                    continue
                 matched_prev = any(
                     p_card == card_val and abs(abs_mid - p_mid) <= int(SAMPLE_RATE_16K * 0.24)
                     for p_card, p_mid in prev_pending
                 )
                 if not matched_prev:
                     next_pending.append((card_val, abs_mid))
+                    stream_blocked_by_pending = True
                     continue
 
             if prior_emitted_info is not None:
