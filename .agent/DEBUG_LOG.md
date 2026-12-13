@@ -1,3 +1,10 @@
+## [2026-12-14] Nâng Cấp Khung Nổi `TOP 3` Web: Lá Bài Nền Trắng Chữ Đỏ To + Kéo Thả Vị Trí + Kéo Kích Thước (`LiveTop3Overlay.tsx`)
+- **Yêu cầu**: Đổi lá bài trong khung `TOP 3` sang nền trắng chữ đỏ to rõ hơn, cho kéo kích thước dài/ngắn (rộng/cao) và kéo thả vị trí tự do.
+- **Thay đổi ([LiveTop3Overlay.tsx](file:///e:/iosapp/web/src/components/LiveTop3Overlay.tsx))**:
+  1. **Lá bài nền trắng + số đỏ đậm to rõ (`CardChip`)**: Tất cả lá bài thường dùng `bg-white text-red-600 border-red-300 font-black` (lá ẩn `0` giữ nền xanh `bg-sky-400` dễ phân biệt); tăng kích thước mặc định lên `42×40px`, chữ `22px` và tự phóng to/thu nhỏ tỷ lệ mượt (`scale` `0.70–1.85`) theo kích thước khung; đồng bộ kiểu nền trắng số đỏ cho cả dãy số & thanh `TOP 3` ngoài Fullscreen (`variant="bar"`).
+  2. **Kéo thả vị trí tự do (Chuột + Cảm ứng)**: Pointer Events trên thanh tiêu đề & thân ô, kẹp an toàn trong màn hình Live Fullscreen, tự lưu vào `localStorage` (`live_top3_pos_v2`).
+  3. **Kéo chỉnh kích thước 3 hướng (Cạnh phải / Cạnh dưới / Góc dưới-phải)**: Rộng `250–780px`, cao `172–640px`, 3 hàng `#1 #2 #3` tự dàn đều chiều cao `flex-1`, tự lưu vào `localStorage` (`live_top3_size_v2`).
+
 ## [2026-12-14] Tối Ưu Tốc Độ Chuông "Ting" Nhanh Gấp Đôi (~112ms Sớm Hơn + Tiếng Sắc 65ms) Không Hồi Quy
 - **Yêu cầu**: Làm tiếng "ting" trên Web kêu nhanh hơn nữa.
 - **Nguyên nhân độ trễ đo được (~420–450ms cũ)**:
