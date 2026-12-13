@@ -30,12 +30,12 @@ interface LiveTop3OverlayProps {
 
 const TOP3_POS_KEY = 'live_top3_pos_v2';
 const TOP3_SIZE_KEY = 'live_top3_size_v2';
-const DEFAULT_WIDTH = 360;
-const DEFAULT_HEIGHT = 248;
+const DEFAULT_WIDTH = 380;
+const DEFAULT_HEIGHT = 276;
 const MIN_WIDTH = 250;
-const MAX_WIDTH = 780;
+const MAX_WIDTH = 960;
 const MIN_HEIGHT = 172;
-const MAX_HEIGHT = 640;
+const MAX_HEIGHT = 760;
 
 function getCardDisplayName(card: string): string {
   switch (card) {
@@ -73,9 +73,10 @@ interface CardChipProps {
   card: string;
   size?: 'md' | 'lg';
   scale?: number;
+  maxHeightPx?: number;
 }
 
-const CardChip: React.FC<CardChipProps> = ({ card, size = 'md', scale }) => {
+const CardChip: React.FC<CardChipProps> = ({ card, size = 'md', scale, maxHeightPx }) => {
   const raw = String(card || '').trim();
   const isHidden = raw === '0' || raw === '__hidden__';
   const colorCls = isHidden
@@ -83,11 +84,13 @@ const CardChip: React.FC<CardChipProps> = ({ card, size = 'md', scale }) => {
     : 'bg-white text-red-600 border-red-300';
 
   if (typeof scale === 'number') {
-    const heightPx = Math.round(40 * scale);
-    const minWidthPx = Math.round(42 * scale);
-    const fontPx = Math.round(22 * scale);
-    const padX = Math.max(5, Math.round(9 * scale));
-    const radiusPx = Math.max(6, Math.round(9 * scale));
+    const rawHeight = Math.round(42 * scale);
+    const heightPx = maxHeightPx ? Math.max(24, Math.min(rawHeight, maxHeightPx)) : rawHeight;
+    const effRatio = heightPx / 42;
+    const minWidthPx = Math.max(26, Math.round(44 * effRatio));
+    const fontPx = Math.max(14, Math.round(24 * effRatio));
+    const padX = Math.max(5, Math.round(9 * effRatio));
+    const radiusPx = Math.max(6, Math.round(9 * effRatio));
     return (
       <span
         style={{
@@ -364,16 +367,25 @@ export const LiveTop3Overlay: React.FC<LiveTop3OverlayProps> = ({
       return null;
     }
 
-    // Hệ số phóng to/thu nhỏ tỷ lệ mượt cho chữ Tụ, điểm và lá bài nền trắng chữ đỏ
+    // Hệ số phóng to/thu nhỏ đồng bộ theo diện tích khung (kéo ngang, dọc hay kéo góc đều phóng to/nhỏ đồng bộ cả Tụ, Điểm & Lá bài)
     const widthScale = boxSize.width / DEFAULT_WIDTH;
     const heightScale = boxSize.height / DEFAULT_HEIGHT;
-    const scale = Math.max(0.70, Math.min(1.85, Math.min(widthScale, heightScale * 1.08)));
-    const badgeFontPx = Math.round(13 * scale);
-    const nameFontPx = Math.round(16 * scale);
-    const titleFontPx = Math.round(16 * scale);
-    const rowPadX = Math.max(8, Math.round(12 * scale));
-    const rowPadY = Math.max(4, Math.round(7 * scale));
-    const chipGap = Math.max(4, Math.round(6 * scale));
+    const areaScale = Math.sqrt(widthScale * heightScale);
+    const scale = Math.max(0.66, Math.min(2.35, areaScale));
+
+    // Chiều cao khả dụng mỗi hàng để chữ Tụ + Điểm và lá bài luôn to tối đa mà không bao giờ bị cắt chữ
+    const rowPadX = Math.max(8, Math.round(13 * scale));
+    const rowPadY = Math.max(4, Math.round(6 * scale));
+    const rowCount = Math.max(1, top3.length);
+    const availBodyH = Math.max(110, boxSize.height - 54);
+    const perRowInnerH = Math.max(30, (availBodyH - (rowCount - 1) * 6) / rowCount - rowPadY * 2 - 4);
+
+    const maxLineFont = Math.max(12, Math.floor(perRowInnerH * 0.44));
+    const badgeFontPx = Math.max(11, Math.min(Math.round(15 * scale), Math.floor(maxLineFont * 0.82)));
+    const nameFontPx = Math.max(13, Math.min(Math.round(22 * scale), maxLineFont));
+    const titleFontPx = Math.max(13, Math.min(Math.round(21 * scale), maxLineFont));
+    const chipMaxH = Math.max(24, Math.floor(perRowInnerH * 0.92));
+    const chipGap = Math.max(4, Math.round(7 * scale));
 
     const resolvedPos = boxPos || {
       x: Math.max(8, getBounds().w - boxSize.width - 12),
@@ -493,7 +505,7 @@ export const LiveTop3Overlay: React.FC<LiveTop3OverlayProps> = ({
                       className="flex items-center flex-wrap justify-end flex-shrink-0"
                     >
                       {player.cards.slice(0, 6).map((c, ci) => (
-                        <CardChip key={ci} card={c} scale={scale} />
+                        <CardChip key={ci} card={c} scale={scale} maxHeightPx={chipMaxH} />
                       ))}
                     </div>
                   )}
@@ -680,17 +692,17 @@ export const LiveTop3Overlay: React.FC<LiveTop3OverlayProps> = ({
                 >
                   <div className="min-w-0">
                     <div className="flex items-center gap-1.5">
-                      <span className={`text-xs font-black px-1.5 py-0.5 rounded leading-none ${style.badge}`}>
+                      <span className={`text-sm font-black px-2 py-0.5 rounded leading-none ${style.badge}`}>
                         #{player.rank || rankNum}
                       </span>
-                      <span className="text-sm sm:text-base font-black text-white truncate">{player.name}</span>
+                      <span className="text-lg sm:text-xl font-black text-white truncate">{player.name}</span>
                       {player.isLung && (
-                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-red-600 text-white font-black">
+                        <span className="text-[11px] px-1.5 py-0.5 rounded bg-red-600 text-white font-black">
                           LỦNG
                         </span>
                       )}
                     </div>
-                    <div className={`text-sm sm:text-base font-black mt-0.5 truncate ${style.text}`}>
+                    <div className={`text-base sm:text-lg font-black mt-0.5 truncate ${style.text}`}>
                       {cleanResultTitle(player.resultTitle)}
                     </div>
                   </div>
