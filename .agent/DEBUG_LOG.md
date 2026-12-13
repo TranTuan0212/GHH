@@ -1,3 +1,24 @@
+## [2026-12-13] Tối Ưu Chuỗi Đọc Nhanh 12 Lá (Đầu Dãy `in_card_sequence`, `"mươi" -> 10` Theo Ngữ Cảnh & Bảo Vệ Đuôi Hơi)
+- **Triệu chứng thực tế (qua stress-test 10 ván 12 lá lặp 2–3 lần `bench_random12_repeats.py`)**:
+  1. Từ đầu tiên của dãy (`idx == 0`) bị chặn `Mơ hồ` (`"không"` `-2.01`, `"ca"` `-2.70`, `"chín"` `-2.32 < -2.00`) dù ngay trong cùng cửa sổ đã có 2–3 lá bài rõ phía sau, do `in_card_sequence` chỉ bật khi `len(valid_cands) > 0 or has_recent_context_global`.
+  2. Khi đọc nhanh nối tiếp số `2..10` với `10` (`"chín mười"`, `"tám mười"`, `"mười mười"`), Vietnamese LM của Zipformer đổi `"mười"` thành `"mươi"` làm mất lá `10` và kéo tụt tỷ lệ bài gây chặn oan `Câu nói chuyện` (vd `H01`, `H05`, `H07`).
+  3. Ở cuối dãy 10–12 lá đọc liền 1 hơi, nếu 1 từ bị nghe méo 1 dấu thành OOV (vd `"đầm"` → `"đâm"` trong `["một", "đâm"]` ở `H03`), bộ lọc `card_hits/len < 65%` & `has_nearby_oov` quét sạch cả lá hợp lệ rõ nét (`"một"`) đứng cạnh.
+- **Cách sửa ĐÚNG ([voice_engine.py](file:///e:/iosapp/voice-worker/voice_engine.py))**:
+  1. **Mở `in_card_sequence` & giải cứu tách riêng ngay cho từ đầu dãy (`has_multi_card_window`)**: khi `len(uncomm_entries) >= 2`, `uncomm_card_hits >= 2`, `uncomm_hit_ratio >= 0.78` và có ít nhất 1 lá khác trong cửa sổ rõ (`lp >= -1.80`).
+  2. **Sửa lỗi LM `"mươi" -> "10"` theo ngữ cảnh (`_resolve_word_card`)**: CHỈ quy `"mươi"` về `"10"` khi `w_idx > 0` và từ đứng ngay trước trong `dec.words` thuộc `MUOI_PRECEDING_NUM_WORDS` (`hai..mười`), tuyệt đối không nhận `"mươi"` đứng riêng hay sau từ không phải số; tính đồng bộ vào `uncomm_card_hits` và `has_distinct_prev_in_win`.
+  3. **Bảo vệ đuôi hơi đang đọc dãy bài (`self._breath_emitted_cards >= 2`)**: đếm số lá đã phát trong cùng hơi nói liên tục (reset về `0` khi dứt hơi / `flush` / `reset_round` / bị chặn hội thoại). Khi đã phát `>= 2` lá trong cùng 1 hơi mà còn lại đúng 1 từ OOV cạnh lá bài cực rõ (`lp >= -0.80`, không thuộc `SOLO_CHATTER_PRONE_WORDS`, không thuộc `BLOCKED_CHATTER_PAIRS`), chỉ bỏ qua từ OOV đó (`Ngoài 14 lá`) thay vì đánh `Câu nói chuyện` làm mất luôn lá bài rõ.
+- **KHÔNG ĐƯỢC làm lại**: Không thêm `"mươi"` vào `CORE_CARD_WORD_MAP` toàn cục (phải giữ điều kiện đứng sau số `2..10`); không mở `in_breath_tail_salvage` khi `_breath_emitted_cards < 2` hoặc khi có `>= 2` từ OOV để giữ `0/12` lọt hội thoại.
+- **Kiểm chứng sau chỉnh sửa cuối**:
+  - `bench_random12_repeats.py` (**10 ván lặp 2–3 lần `H01..H10`**):
+    - `GAP=120ms`: `apple_hw` tăng `7/10 → 8/10` đúng tuyệt đối 12/12 (**117/120 = 97.5%**), `discord` tăng `2/10 → 4/10` (**112/120 = 93.3%**).
+    - `GAP=60ms`: `apple_hw` tăng `3/10 → 6/10` (**115/120 = 95.8%**), `discord` tăng `2/10 → 7/10` (**110/120 = 91.7%**).
+  - `bench_random12_repeats.py` (**10 ván 12 lá random hoàn toàn `R01..R10`, seed=9999**):
+    - `GAP=120ms`: `apple_hw` **9/10 đúng tuyệt đối 12/12 (119/120 = 99.2%)**, `discord` **8/10 (118/120 = 98.3%)**.
+    - `GAP=60ms`: `apple_hw` **8/10 (118/120 = 98.3%)**, `discord` **6/10 (116/120 = 96.7%)**.
+  - `repro_0012345.py`: **6/6 tuyệt đối `7/7 exact=True`** trên cả `discord` & `apple_hw` ở `1.34s`, `1.55s` (`discord` tăng `6/7 → 7/7`), `1.80s`.
+  - `bench_v3_fast.py`: `rec_48` / `+FAN8dB` / `0.65x` / `0.75x` **16/16 EXACT**, `rec_49` **`30/30` (`apple_hw`) & `28/30` (`discord`)**, `rec_45` **20/20**, `rec_32/34/36/37` **12/12**, **`26 OOV` `0 FP`**, **`Continuous Chatter` `0/12`**, **`20s` phòng+thở/đập `0 FP`**, **`10s` quạt `0 FP`**.
+  - `bench_voice_worker.py` & `test_e2e_voice_and_top3.py`: **PASS 100%**.
+
 ## [2026-12-13] Vá 3 Lỗi Mất Số Trên Chuỗi Đọc Siêu Nhanh `0 0 1 2 3 4 5` (`dpdfnet2_16k` & `apple_hw`)
 - **Triệu chứng thực tế**: Thử trọn bộ 7 lá thật `0 0 1 2 3 4 5` (`"không không một hai ba bốn năm"`) ở `1.34–1.80s` trên `dpdfnet2_16k` bị mất 2nd `'0'` và `'2'` (`"hai"`) y hệt log `17:14` (`5/7: ['0', 'A', '3', '4', '5']`), dù `apple_hw` đạt `7/7`.
 - **Nguyên nhân gốc đã truy vết trực tiếp (`trace_discord_0012345.py`)**:

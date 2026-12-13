@@ -93,6 +93,11 @@ ACE_MULTI_SUBWORD_WORDS = {"xì", "sì", "át", "ách"}
 BLOCKED_CHATTER_PAIRS = {"dạ không", "không bỏ", "bỏ không", "không dạ", "ừ không", "à không"}
 # Các từ trong bảng 14 lá trùng với thán từ / đại từ giao tiếp rất hay xuất hiện đứng riêng khi nói chuyện
 SOLO_CHATTER_PRONE_WORDS = {"dạ", "bỏ", "tư", "lăm"}
+# Từ số lượng đứng liền trước có thể khiến Zipformer Vietnamese LM đổi "mười" nối tiếp thành "mươi"
+# (vd: "chín mười" -> "chín mươi", "tám mười" -> "tám mươi", "mười mười" -> "mười mươi")
+MUOI_PRECEDING_NUM_WORDS = {
+    "hai", "ba", "bốn", "tư", "năm", "lăm", "sáu", "bảy", "bẩy", "tám", "chín", "mười",
+}
 # Thán từ / từ đệm 1 chữ quá dễ kích hoạt từ hơi thở hoặc câu hội thoại (tuyệt đối không cho lưu làm từ đồng âm)
 BLOCKED_ALIAS_WORDS = {
     "a", "à", "á", "ạ", "ả", "ã",
@@ -832,6 +837,7 @@ class VoiceSessionProcessor:
         self._last_emitted_word_info: Optional[Tuple[str, int]] = None  # (card_val, abs_sample)
         self._pending_stream_words: List[Tuple[str, int]] = []  # 2-tick stability consensus buffer
         self._recent_chatter_until_sample = 0
+        self._breath_emitted_cards = 0  # Cards emitted during the current unbroken speech breath
 
         # Sequence & telemetry
         self._seq = 0
@@ -888,6 +894,7 @@ class VoiceSessionProcessor:
         self._pending_stream_words.clear()
         self._recent_chatter_until_sample = 0
         self._speech_trigger_sample = 0
+        self._breath_emitted_cards = 0
 
     def _decimate_48k_to_16k(self, x: np.ndarray, is_raw: bool) -> np.ndarray:
         if len(x) == 0:
@@ -978,6 +985,7 @@ class VoiceSessionProcessor:
             events.extend(self._decode_and_commit(is_final_pause=True))
             self._speech_active = False
             self._quiet_chunks_after_speech = 0
+            self._breath_emitted_cards = 0
         return events
 
     def _format_clarity(self, rms: float, raw_rms: float) -> Tuple[str, str]:
@@ -1083,6 +1091,7 @@ class VoiceSessionProcessor:
                     self._quiet_chunks_after_speech = 0
                     self._chunks_since_last_decode = 0
                     self._pending_stream_words.clear()
+                    self._breath_emitted_cards = 0
                     if self.vad is not None:
                         self.vad.reset()
 
@@ -1243,6 +1252,21 @@ class VoiceSessionProcessor:
         if not dec.words:
             return empty_res
 
+        def _resolve_word_card(w_idx: int) -> Optional[str]:
+            w_txt = dec.words[w_idx].word
+            cv = active_word_map.get(w_txt)
+            if cv is not None:
+                return cv
+            # Contextual LM repair: Vietnamese ASR turns rapid "<num> mười" into "<num> mươi"
+            # ONLY map "mươi" -> "10" when directly preceded by a numeric card word in the same window.
+            if (
+                w_txt == "mươi"
+                and w_idx > 0
+                and dec.words[w_idx - 1].word in MUOI_PRECEDING_NUM_WORDS
+            ):
+                return "10"
+            return None
+
         win_dur_sec = len(seg_clean) / float(SAMPLE_RATE_16K)
         stable_cutoff_sec = win_dur_sec if is_final_pause else max(0.0, win_dur_sec - 0.28)
 
@@ -1290,7 +1314,7 @@ class VoiceSessionProcessor:
                     abs_e = win_start + int(wsp.end_sec * SAMPLE_RATE_16K)
                     candidates.append((idx, wsp, abs_s, abs_e))
 
-        uncomm_words: List[WordSpan] = []
+        uncomm_entries: List[Tuple[int, WordSpan]] = []
         for idx, w in enumerate(dec.words):
             if idx == 0 and w.start_sec <= 0.02:
                 if token0_is_prior_commit:
@@ -1299,10 +1323,16 @@ class VoiceSessionProcessor:
                 mid_s = (w.start_sec + w.end_sec) * 0.5
                 if window_has_prior_commit and mid_s <= max(0.0, commit_rel_sec - 0.02):
                     continue
-            uncomm_words.append(w)
+            uncomm_entries.append((idx, w))
 
-        if len(uncomm_words) >= 2:
-            if len(uncomm_words) == 2 and f"{uncomm_words[0].word} {uncomm_words[1].word}" in BLOCKED_CHATTER_PAIRS:
+        uncomm_card_hits = sum(1 for u_idx, _ in uncomm_entries if _resolve_word_card(u_idx) is not None)
+        uncomm_hit_ratio = uncomm_card_hits / float(max(1, len(uncomm_entries)))
+
+        if len(uncomm_entries) >= 2:
+            if (
+                len(uncomm_entries) == 2
+                and f"{uncomm_entries[0][1].word} {uncomm_entries[1][1].word}" in BLOCKED_CHATTER_PAIRS
+            ):
                 return {
                     **empty_res,
                     "dec_words": dec.words,
@@ -1310,8 +1340,21 @@ class VoiceSessionProcessor:
                     "elapsed_ms": dec.elapsed_ms,
                     "chatter_reason": f'Câu hội thoại ("{dec.text}")',
                 }
-            card_hits = sum(1 for w in uncomm_words if w.word in active_word_map)
-            if (card_hits / len(uncomm_words)) < 0.65:
+            # In-breath mid-hand tail protection: if the user already emitted >= 2 cards in this
+            # unbroken breath and the 2-word tail has 1 crystal-clear card + 1 misheard OOV
+            # (e.g. "một đâm" at end of 12-card hand), skip only the OOV rather than wiping the card.
+            in_breath_tail_salvage = (
+                self._breath_emitted_cards >= 2
+                and len(uncomm_entries) == 2
+                and uncomm_card_hits == 1
+                and any(
+                    _resolve_word_card(u_idx) is not None
+                    and uw.word not in SOLO_CHATTER_PRONE_WORDS
+                    and ((not uw.has_log_prob) or uw.avg_log_prob >= -0.80)
+                    for u_idx, uw in uncomm_entries
+                )
+            )
+            if uncomm_hit_ratio < 0.65 and not in_breath_tail_salvage:
                 return {
                     **empty_res,
                     "dec_words": dec.words,
@@ -1319,7 +1362,7 @@ class VoiceSessionProcessor:
                     "elapsed_ms": dec.elapsed_ms,
                     "chatter_reason": f'Câu nói chuyện ("{dec.text}")',
                 }
-        elif not is_final_pause and not has_recent_context_global and len(uncomm_words) <= 1 and self._quiet_chunks_after_speech == 0:
+        elif not is_final_pause and not has_recent_context_global and len(uncomm_entries) <= 1 and self._quiet_chunks_after_speech == 0:
             return {
                 **empty_res,
                 "dec_words": dec.words,
@@ -1338,9 +1381,7 @@ class VoiceSessionProcessor:
 
         old_age_abs = max(win_start, win_end - int(SAMPLE_RATE_16K * 0.75))
         in_chatter_cooldown = win_end < self._recent_chatter_until_sample
-        uncomm_hit_ratio = (
-            sum(1 for w in uncomm_words if w.word in active_word_map) / float(max(1, len(uncomm_words)))
-        )
+        uncomm_oov_count = len(uncomm_entries) - uncomm_card_hits
 
         valid_cands: List[dict] = []
         rejected_events: List[Tuple[int, int, dict]] = []
@@ -1360,7 +1401,8 @@ class VoiceSessionProcessor:
                 # Never let word_advance overshoot into the onset of a known rapid next word!
                 word_advance = min(word_advance, max(abs_end + 160, next_abs_s - 640))
 
-            if wsp.word not in active_word_map:
+            resolved_card = _resolve_word_card(idx)
+            if resolved_card is None:
                 if is_old_token:
                     rejected_events.append((
                         abs_mid,
@@ -1373,16 +1415,23 @@ class VoiceSessionProcessor:
                     ))
                 continue
 
-            if len(uncomm_words) >= 2 and uncomm_hit_ratio < 0.78:
-                has_nearby_oov = any(
-                    (uw.word not in active_word_map)
-                    and abs(((win_start + int((uw.start_sec + uw.end_sec) * 0.5 * SAMPLE_RATE_16K)) - abs_mid)) <= int(SAMPLE_RATE_16K * 0.48)
-                    for uw in uncomm_words
+            if len(uncomm_entries) >= 2 and uncomm_hit_ratio < 0.78:
+                strong_in_breath_card = (
+                    self._breath_emitted_cards >= 2
+                    and uncomm_oov_count <= 1
+                    and wsp.word not in SOLO_CHATTER_PRONE_WORDS
+                    and ((not wsp.has_log_prob) or wsp.avg_log_prob >= -0.80)
                 )
-                if has_nearby_oov:
-                    if is_old_token:
-                        consume_cands.append(word_advance)
-                    continue
+                if not strong_in_breath_card:
+                    has_nearby_oov = any(
+                        (_resolve_word_card(u_idx) is None)
+                        and abs(((win_start + int((uw.start_sec + uw.end_sec) * 0.5 * SAMPLE_RATE_16K)) - abs_mid)) <= int(SAMPLE_RATE_16K * 0.48)
+                        for u_idx, uw in uncomm_entries
+                    )
+                    if has_nearby_oov:
+                        if is_old_token:
+                            consume_cands.append(word_advance)
+                        continue
 
             if idx == 0:
                 w_lo = max(self._ring_base_sample, self._last_emitted_end_sample + 160, abs_start - 640)
@@ -1432,15 +1481,27 @@ class VoiceSessionProcessor:
                     continue
                 owner_boost = boosted
 
+            has_other_confident_card = any(
+                u_idx != idx
+                and _resolve_word_card(u_idx) is not None
+                and ((not uw.has_log_prob) or uw.avg_log_prob >= -1.80)
+                for u_idx, uw in uncomm_entries
+            )
+            has_multi_card_window = (
+                len(uncomm_entries) >= 2
+                and uncomm_card_hits >= 2
+                and uncomm_hit_ratio >= 0.78
+                and has_other_confident_card
+            )
             in_card_sequence = (
-                (len(valid_cands) > 0 or has_recent_context_global)
+                (len(valid_cands) > 0 or has_recent_context_global or has_multi_card_window)
                 and not in_chatter_cooldown
-                and (len(uncomm_words) <= 1 or uncomm_hit_ratio >= 0.78)
+                and (len(uncomm_entries) <= 1 or uncomm_hit_ratio >= 0.78)
             )
 
             def _calc_min_lp(word_txt: str) -> float:
                 mlp = sens.zip_ace_subword_min_lp if word_txt in ACE_MULTI_SUBWORD_WORDS else sens.zip_core_min_lp
-                if not in_card_sequence and len(uncomm_words) <= 1 and word_txt in SOLO_CHATTER_PRONE_WORDS:
+                if not in_card_sequence and len(uncomm_entries) <= 1 and word_txt in SOLO_CHATTER_PRONE_WORDS:
                     mlp = max(mlp, -1.15 if sens.name == "sensitive" else -0.95)
                 if is_ambient_faint:
                     mlp = max(mlp, -0.70)
@@ -1459,8 +1520,8 @@ class VoiceSessionProcessor:
                 return mlp
 
             min_lp = _calc_min_lp(wsp.word)
-            card_val = active_word_map[wsp.word]
-            is_custom_alias = wsp.word not in CORE_CARD_WORD_MAP
+            card_val = resolved_card
+            is_custom_alias = (wsp.word not in CORE_CARD_WORD_MAP) and (wsp.word != "mươi")
 
             tail_ref = (
                 (valid_cands[-1]["card_val"], valid_cands[-1]["abs_mid"])
@@ -1488,7 +1549,7 @@ class VoiceSessionProcessor:
                     and not is_trailing_echo
                     and not is_ambient_faint
                     and w_pk >= 0.05
-                    and (has_recent_context_global or window_has_prior_commit or len(valid_cands) > 0 or idx > 0)
+                    and (has_recent_context_global or window_has_prior_commit or len(valid_cands) > 0 or idx > 0 or has_multi_card_window)
                 )
                 if can_isolate_rescue:
                     prev_emit_guard = (
@@ -1550,7 +1611,7 @@ class VoiceSessionProcessor:
                     continue
 
             has_distinct_prev_in_win = False
-            if idx > 0 and active_word_map.get(dec.words[idx - 1].word) == card_val:
+            if idx > 0 and _resolve_word_card(idx - 1) == card_val:
                 prev_win_mid = win_start + int((dec.words[idx - 1].start_sec + dec.words[idx - 1].end_sec) * 0.5 * SAMPLE_RATE_16K)
                 has_distinct_prev_in_win = abs(abs_mid - prev_win_mid) <= int(SAMPLE_RATE_16K * 0.34)
 
@@ -1852,6 +1913,7 @@ class VoiceSessionProcessor:
             if not b_clean_override:
                 self._pending_stream_words.clear()
                 if is_final_pause:
+                    self._breath_emitted_cards = 0
                     self._recent_chatter_until_sample = max(
                         self._recent_chatter_until_sample, win_end + int(SAMPLE_RATE_16K * 1.00)
                     )
@@ -1869,6 +1931,7 @@ class VoiceSessionProcessor:
         ):
             self._pending_stream_words.clear()
             if is_final_pause:
+                self._breath_emitted_cards = 0
                 self._recent_chatter_until_sample = max(
                     self._recent_chatter_until_sample, win_end + int(SAMPLE_RATE_16K * 1.00)
                 )
@@ -1980,6 +2043,7 @@ class VoiceSessionProcessor:
             self._last_emitted_end_sample = max(self._last_emitted_end_sample, acoustic_end)
             max_committed_abs = max(max_committed_abs, word_advance)
             self._recent_chatter_until_sample = 0
+            self._breath_emitted_cards += 1
             emitted_any = True
             q = max(0.0, min(1.0, 1.0 + c["avg_lp"] / 2.2))
             conf = max(76, min(99, round(76.0 + q * 23.0))) if c["has_lp"] else 95
