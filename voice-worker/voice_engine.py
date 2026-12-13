@@ -268,6 +268,7 @@ class SharedVoiceModels:
             decoding_method="modified_beam_search",
             max_active_paths=4,
             hotwords_file=str(self.hotwords_file),
+            # Keep hotwords_score=1.0: higher values (1.3+) hurt rapid 2x/3x repeat hands (see DEBUG_LOG.md)
             hotwords_score=1.0,
             modeling_unit="bpe" if self.bpe_vocab_path.exists() else "cjkchar",
             bpe_vocab=str(self.bpe_vocab_path) if self.bpe_vocab_path.exists() else "",
@@ -808,6 +809,7 @@ class VoiceSessionProcessor:
         self._decim_rem_raw = np.zeros(0, dtype=np.float32)
 
         self._denoise_in_buf = np.zeros(0, dtype=np.float32)
+        self._raw_align_buf = self._make_raw_align_buf()
 
         # Continuous 16kHz ring buffers (10s capacity)
         self._pending_clean_16k = np.zeros(0, dtype=np.float32)
@@ -884,6 +886,16 @@ class VoiceSessionProcessor:
                 attenuation_limit_db=self.attenuation_limit_db,
             )
             self._denoise_in_buf = np.zeros(0, dtype=np.float32)
+            self._raw_align_buf = self._make_raw_align_buf()
+
+    def _make_raw_align_buf(self) -> np.ndarray:
+        """
+        Pre-seed FIFO delay buffer so `_raw_ring` aligns to 0ms envelope lag with `_clean_ring`
+        without dropping any raw samples (DPDFNet2 16k/48k has +40ms = 640-sample STFT lag; GTCRN = 0ms).
+        """
+        if self.denoiser is not None and self.active_denoiser_tag.startswith("dpdfnet"):
+            return np.zeros(640, dtype=np.float32)
+        return np.zeros(0, dtype=np.float32)
 
     def reset_round(self) -> None:
         self._seq = 0
@@ -939,9 +951,12 @@ class VoiceSessionProcessor:
             self._denoise_in_buf = self._denoise_in_buf[n_proc:]
             clean_48k = np.asarray(self.denoiser.run(to_denoise, 48000).samples, dtype=np.float32)
             clean_16k = self._decimate_48k_to_16k(clean_48k, is_raw=False)
-            raw_16k = self._decimate_48k_to_16k(to_denoise, is_raw=True)
-            m = min(len(clean_16k), len(raw_16k))
-            clean_16k, raw_16k = clean_16k[:m], raw_16k[:m]
+            raw_16k_step = self._decimate_48k_to_16k(to_denoise, is_raw=True)
+            self._raw_align_buf = np.concatenate([self._raw_align_buf, raw_16k_step])
+            m = min(len(clean_16k), len(self._raw_align_buf))
+            clean_16k = clean_16k[:m]
+            raw_16k = self._raw_align_buf[:m]
+            self._raw_align_buf = self._raw_align_buf[m:]
         else:
             raw_16k_in = self._decimate_48k_to_16k(hp_in, is_raw=True) if self.sample_rate == 48000 else hp_in
             shift = max(1, int(self.denoiser.frame_shift_in_samples))
@@ -952,8 +967,11 @@ class VoiceSessionProcessor:
             to_denoise = self._denoise_in_buf[:n_proc]
             self._denoise_in_buf = self._denoise_in_buf[n_proc:]
             clean_16k = np.asarray(self.denoiser.run(to_denoise, SAMPLE_RATE_16K).samples, dtype=np.float32)
-            m = min(len(clean_16k), len(to_denoise))
-            clean_16k, raw_16k = clean_16k[:m], to_denoise[:m]
+            self._raw_align_buf = np.concatenate([self._raw_align_buf, to_denoise])
+            m = min(len(clean_16k), len(self._raw_align_buf))
+            clean_16k = clean_16k[:m]
+            raw_16k = self._raw_align_buf[:m]
+            self._raw_align_buf = self._raw_align_buf[m:]
 
         if len(clean_16k) == 0:
             return events
@@ -1118,19 +1136,22 @@ class VoiceSessionProcessor:
         abs_end: int,
         win_end: int,
         next_word_abs_start: Optional[int] = None,
+        use_raw_ring: bool = False,
     ) -> int:
         """
         Zipformer single-token BPE words carry point timestamps near syllable ONSET (end_sec == start_sec),
-        leaving 150-260ms of vowel/coda tail after `abs_end`. Walk the 10ms clean RMS envelope to find
-        the word's true acoustic end without ever crossing into the next rapid word!
+        leaving 150-260ms of vowel/coda tail after `abs_end`. Walk the 10ms RMS envelope on the matching
+        decode ring to find the word's true acoustic end without ever crossing into the next rapid word!
         """
+        ring = self._raw_ring if use_raw_ring else self._clean_ring
+        bg_floor = self._bg_raw_rms if use_raw_ring else self._bg_clean_rms
         max_scan = abs_end + int(SAMPLE_RATE_16K * 0.42)
         if next_word_abs_start is not None and next_word_abs_start > abs_end + 320:
             max_scan = min(max_scan, next_word_abs_start - 480)
         scan_end = min(win_end, max(abs_end + 640, max_scan))
 
         pk_slice = self._slice_abs(
-            self._clean_ring,
+            ring,
             max(self._ring_base_sample, self._last_emitted_end_sample + 160, abs_start - 480),
             min(scan_end, abs_end + 4800),
         )
@@ -1138,14 +1159,14 @@ class VoiceSessionProcessor:
         if peak_e < 0.002:
             return min(scan_end, abs_end + 640)
 
-        tail = self._slice_abs(self._clean_ring, abs_end, scan_end)
+        tail = self._slice_abs(ring, abs_end, scan_end)
         nf = len(tail) // HOP_SIZE
         if nf < 3:
             return min(scan_end, abs_end + 640)
 
         frames = tail[: nf * HOP_SIZE].reshape(nf, HOP_SIZE)
         frms = np.sqrt(np.mean(frames * frames, axis=1))
-        quiet_th = max(self._bg_clean_rms * 2.2, peak_e * 0.16, 0.004)
+        quiet_th = max(bg_floor * 2.2, peak_e * 0.16, 0.004)
         peak_idx = int(np.argmax(frms[: min(nf, 28)]))
 
         quiet_run = 0
@@ -1169,22 +1190,24 @@ class VoiceSessionProcessor:
 
         return min(scan_end, max(abs_end + 640, abs_end + (found_idx + 1) * HOP_SIZE))
 
-    def _has_energy_valley_between(self, pos_a: int, pos_b: int) -> bool:
+    def _has_energy_valley_between(self, pos_a: int, pos_b: int, use_raw_ring: bool = False) -> bool:
         """Returns True if there is a clear inter-syllable RMS dip between two candidate centers."""
         if pos_b <= pos_a + 640:
             return False
-        seg = self._slice_abs(self._clean_ring, pos_a + 320, pos_b - 160)
+        ring = self._raw_ring if use_raw_ring else self._clean_ring
+        bg_floor = self._bg_raw_rms if use_raw_ring else self._bg_clean_rms
+        seg = self._slice_abs(ring, pos_a + 320, pos_b - 160)
         nf = len(seg) // HOP_SIZE
         if nf < 3:
             return False
         frames = seg[: nf * HOP_SIZE].reshape(nf, HOP_SIZE)
         frms = np.sqrt(np.mean(frames * frames, axis=1))
-        pk_a = self._peak_rms(self._slice_abs(self._clean_ring, pos_a - 640, pos_a + 1280))
-        pk_b = self._peak_rms(self._slice_abs(self._clean_ring, pos_b - 640, pos_b + 1280))
+        pk_a = self._peak_rms(self._slice_abs(ring, pos_a - 640, pos_a + 1280))
+        pk_b = self._peak_rms(self._slice_abs(ring, pos_b - 640, pos_b + 1280))
         ref_pk = min(pk_a, pk_b)
         if ref_pk < 0.004:
             return False
-        return float(np.min(frms)) <= max(self._bg_clean_rms * 2.4, ref_pk * 0.25)
+        return float(np.min(frms)) <= max(bg_floor * 2.4, ref_pk * 0.25)
 
     def _emit_card(
         self,
@@ -1223,10 +1246,13 @@ class VoiceSessionProcessor:
         uncomm_pk: float,
         active_word_map: Dict[str, str],
         has_recent_context_global: bool,
+        use_raw_asr: bool = False,
     ) -> dict:
         """
         Read-only evaluation of one staggered time window [win_start, win_end] (Cut A or Cut B)
         for W-pattern dual-window merging. Never mutates session commit state.
+        When `use_raw_asr=True`, ASR reads from `_raw_ring` (preserving >2.5kHz fricatives /s/, /kh/, /b/
+        in clean/high-SNR rooms) while energy/VAD noise gates still enforce `_clean_ring` (DPDFNet2).
         """
         empty_res = {
             "dec_words": [],
@@ -1240,7 +1266,8 @@ class VoiceSessionProcessor:
             "consume_cands": [],
             "pending_pos": [],
         }
-        seg_clean = self._slice_abs(self._clean_ring, win_start, win_end)
+        asr_ring = self._raw_ring if use_raw_asr else self._clean_ring
+        seg_clean = self._slice_abs(asr_ring, win_start, win_end)
         if len(seg_clean) < int(SAMPLE_RATE_16K * 0.14):
             return empty_res
 
@@ -1395,7 +1422,7 @@ class VoiceSessionProcessor:
                 if idx + 1 < len(dec.words)
                 else None
             )
-            acoustic_end = self._find_word_acoustic_end(abs_start, abs_end, win_end, next_abs_s)
+            acoustic_end = self._find_word_acoustic_end(abs_start, abs_end, win_end, next_abs_s, use_raw_ring=use_raw_asr)
             word_advance = acoustic_end + 480
             if next_abs_s is not None and next_abs_s > abs_end + 320:
                 # Never let word_advance overshoot into the onset of a known rapid next word!
@@ -1433,11 +1460,16 @@ class VoiceSessionProcessor:
                             consume_cands.append(word_advance)
                         continue
 
+            prev_end_guard = (
+                max(self._last_emitted_end_sample, valid_cands[-1]["acoustic_end"])
+                if valid_cands
+                else self._last_emitted_end_sample
+            )
             if idx == 0:
-                w_lo = max(self._ring_base_sample, self._last_emitted_end_sample + 160, abs_start - 640)
+                w_lo = max(self._ring_base_sample, prev_end_guard + 160, abs_start - 640)
                 w_hi = min(win_end, abs_end + 1600)
             else:
-                w_lo = max(self._ring_base_sample, self._last_emitted_end_sample + 160, abs_start - 960)
+                w_lo = max(self._ring_base_sample, prev_end_guard + 160, abs_start - 960)
                 fwd_cap = (next_abs_s - 320) if (next_abs_s is not None and next_abs_s > abs_end + 480) else win_end
                 w_hi = min(win_end, fwd_cap, abs_end + 4800)
             w_clean = self._slice_abs(self._clean_ring, w_lo, w_hi)
@@ -1533,7 +1565,7 @@ class VoiceSessionProcessor:
                 prev_val, prev_mid = tail_ref
                 gap_tail = abs(abs_mid - prev_mid)
                 related_echo = (prev_val == card_val) or (prev_val == "__hidden__" and wsp.word in {"k", "c"})
-                if related_echo and gap_tail <= int(SAMPLE_RATE_16K * 0.55) and not self._has_energy_valley_between(prev_mid, abs_mid):
+                if related_echo and gap_tail <= int(SAMPLE_RATE_16K * 0.55) and not self._has_energy_valley_between(prev_mid, abs_mid, use_raw_ring=use_raw_asr):
                     is_trailing_echo = True
 
             if is_trailing_echo and wsp.has_log_prob and wsp.avg_log_prob < -1.55:
@@ -1568,7 +1600,7 @@ class VoiceSessionProcessor:
                         iso_end = min(win_end, max(acoustic_end + 1600, next_abs_s - 160))
                     else:
                         iso_end = win_end
-                    iso_clean = self._slice_abs(self._clean_ring, iso_start, iso_end)
+                    iso_clean = self._slice_abs(asr_ring, iso_start, iso_end)
                     if len(iso_clean) >= int(SAMPLE_RATE_16K * 0.14):
                         iso_dec = self.models.decode_words_with_timestamps(
                             iso_clean,
@@ -1709,10 +1741,22 @@ class VoiceSessionProcessor:
 
         active_word_map = self.models.get_room_word_map(self.room_id)
 
+        # SNR-Adaptive ASR source selection (anti-distortion for DPDFNet2):
+        # DPDFNet2 attenuates ~65% of >2.5kHz fricative energy (/s/, /kh/) in clean/quiet rooms.
+        # Keep DPDFNet2 100% active on Silero VAD + energy/noise gates (0 FP on fan/room),
+        # while feeding crisp un-warped `_raw_ring` to Zipformer ASR when the room is quiet & SNR is high.
+        use_raw_primary = (
+            self.denoiser is not None
+            and self._bg_initialized
+            and bg_raw < 0.006
+            and uncomm_room_snr >= 14.0
+        )
+
         # PROBE MODE (Học Từ Đồng Âm 10 Lần): giữ nguyên cơ chế 1 luồng trả từ thật AI nghe được
         if self.probe_mode:
+            probe_seg = self._slice_abs(self._raw_ring if use_raw_primary else self._clean_ring, win_start_a, win_end)
             dec = self.models.decode_words_with_timestamps(
-                seg_clean,
+                probe_seg,
                 pad_count=960,
                 max_gain=sens.zip_max_decode_gain,
             )
@@ -1720,7 +1764,7 @@ class VoiceSessionProcessor:
                 if is_final_pause:
                     self._pending_stream_words.clear()
                 return events
-            win_dur_sec = len(seg_clean) / float(SAMPLE_RATE_16K)
+            win_dur_sec = len(probe_seg) / float(SAMPLE_RATE_16K)
             stable_cutoff_sec = win_dur_sec if is_final_pause else max(0.0, win_dur_sec - 0.28)
             window_has_prior_commit = (
                 not force_isolated
@@ -1762,7 +1806,7 @@ class VoiceSessionProcessor:
                     if idx + 1 < len(dec.words)
                     else None
                 )
-                acoustic_end = self._find_word_acoustic_end(abs_start, abs_end, win_end, next_abs_s)
+                acoustic_end = self._find_word_acoustic_end(abs_start, abs_end, win_end, next_abs_s, use_raw_ring=use_raw_primary)
                 word_advance = acoustic_end + 480
                 if idx == 0:
                     w_lo = max(self._ring_base_sample, self._last_emitted_end_sample + 160, abs_start - 640)
@@ -1837,6 +1881,7 @@ class VoiceSessionProcessor:
             uncomm_pk=uncomm_pk,
             active_word_map=active_word_map,
             has_recent_context_global=has_recent_context,
+            use_raw_asr=use_raw_primary,
         )
 
         # Compute complementary 50%-shifted Cut B start (never reach deep back into already-committed words)
@@ -1897,7 +1942,16 @@ class VoiceSessionProcessor:
                 uncomm_pk=uncomm_pk,
                 active_word_map=active_word_map,
                 has_recent_context_global=has_recent_context,
+                use_raw_asr=use_raw_primary,
             )
+
+        can_raw_crosscheck = (
+            self.denoiser is not None
+            and not use_raw_primary
+            and not force_isolated
+            and uncomm_room_snr >= 4.5
+        )
+        res_raw_cc: Optional[dict] = None
 
         # Anti-chatter arbitration across Cut A & Cut B:
         # Never let a cropped Cut B single-word bypass Cut A's multi-word OOV chatter block;
@@ -1910,7 +1964,30 @@ class VoiceSessionProcessor:
                 and len(res_b["valid_cands"]) == len(res_b["dec_words"])
                 and min(c["avg_lp"] for c in res_b["valid_cands"]) >= -1.20
             )
-            if not b_clean_override:
+            raw_clean_override = False
+            if not b_clean_override and can_raw_crosscheck and self._breath_emitted_cards >= 1:
+                res_raw_cc = self._eval_window(
+                    win_start=win_start_a,
+                    win_end=win_end,
+                    is_final_pause=is_final_pause,
+                    force_isolated=force_isolated,
+                    allow_context_lookback=has_recent_context,
+                    sens=sens,
+                    bg_raw=bg_raw,
+                    has_owner_vp=has_owner_vp,
+                    eff_min_pk=eff_min_pk,
+                    uncomm_pk=uncomm_pk,
+                    active_word_map=active_word_map,
+                    has_recent_context_global=has_recent_context,
+                    use_raw_asr=True,
+                )
+                raw_clean_override = (
+                    res_raw_cc["chatter_reason"] is None
+                    and len(res_raw_cc["dec_words"]) >= 2
+                    and len(res_raw_cc["valid_cands"]) == len(res_raw_cc["dec_words"])
+                    and min(c["avg_lp"] for c in res_raw_cc["valid_cands"]) >= -1.00
+                )
+            if not b_clean_override and not raw_clean_override:
                 self._pending_stream_words.clear()
                 if is_final_pause:
                     self._breath_emitted_cards = 0
@@ -1921,8 +1998,12 @@ class VoiceSessionProcessor:
                     self._committed_until_sample = max(self._committed_until_sample, safe_tail)
                     return [{"type": "rejected", "reason": res_a["chatter_reason"], "rms": round(uncomm_pk, 5)}]
                 return events
-            # Discard noisy A, promote clean B
-            res_a = {**res_a, "valid_cands": [], "rejected_events": [], "consume_cands": [], "chatter_reason": None}
+            if raw_clean_override and res_raw_cc is not None:
+                res_a = res_raw_cc
+                res_b = None
+            else:
+                # Discard noisy A, promote clean B
+                res_a = {**res_a, "valid_cands": [], "rejected_events": [], "consume_cands": [], "chatter_reason": None}
 
         if (
             res_b is not None
@@ -1947,7 +2028,42 @@ class VoiceSessionProcessor:
         raw_pool: List[dict] = [{**c, "src": "A", "merged_srcs": {"A"}} for c in res_a["valid_cands"]]
         if res_b is not None and res_b["chatter_reason"] is None:
             raw_pool.extend({**c, "src": "B", "merged_srcs": {"B"}} for c in res_b["valid_cands"])
-        raw_pool.sort(key=lambda c: (c["abs_mid"], 0 if c["src"] == "A" else 1))
+
+        # Smart Raw Cross-Check for DPDFNet2 OOV distortion in moderate noise (e.g. "sáu"->"cháu", "bốn"->"bộ")
+        if can_raw_crosscheck and res_raw_cc is None and res_a["rejected_events"]:
+            existing_mids = [c["abs_mid"] for c in raw_pool]
+            unrescued_oov_mids = [
+                rej_mid
+                for rej_mid, _, rej_ev in res_a["rejected_events"]
+                if str(rej_ev.get("reason", "")).startswith("Ngoài 14 lá")
+                and not any(abs(rej_mid - em) <= int(SAMPLE_RATE_16K * 0.26) for em in existing_mids)
+            ]
+            if unrescued_oov_mids:
+                res_raw_cc = self._eval_window(
+                    win_start=win_start_a,
+                    win_end=win_end,
+                    is_final_pause=is_final_pause,
+                    force_isolated=force_isolated,
+                    allow_context_lookback=has_recent_context,
+                    sens=sens,
+                    bg_raw=bg_raw,
+                    has_owner_vp=has_owner_vp,
+                    eff_min_pk=eff_min_pk,
+                    uncomm_pk=uncomm_pk,
+                    active_word_map=active_word_map,
+                    has_recent_context_global=has_recent_context,
+                    use_raw_asr=True,
+                )
+                if res_raw_cc["chatter_reason"] is None:
+                    for rc in res_raw_cc["valid_cands"]:
+                        if (
+                            rc["word"] not in SOLO_CHATTER_PRONE_WORDS
+                            and ((not rc["has_lp"]) or rc["avg_lp"] >= -0.95)
+                            and any(abs(rc["abs_mid"] - om) <= int(SAMPLE_RATE_16K * 0.24) for om in unrescued_oov_mids)
+                        ):
+                            raw_pool.append({**rc, "src": "R", "merged_srcs": {"R"}})
+
+        raw_pool.sort(key=lambda c: (c["abs_mid"], 0 if c["src"] == "A" else (1 if c["src"] == "B" else 2)))
 
         merged_cands: List[dict] = []
         for c in raw_pool:
@@ -1960,7 +2076,11 @@ class VoiceSessionProcessor:
                 mid_diff = abs(c["abs_mid"] - ex["abs_mid"])
                 if mid_diff >= best_diff:
                     continue
-                no_valley = not self._has_energy_valley_between(min(ex["abs_mid"], c["abs_mid"]), max(ex["abs_mid"], c["abs_mid"]))
+                no_valley = not self._has_energy_valley_between(
+                    min(ex["abs_mid"], c["abs_mid"]),
+                    max(ex["abs_mid"], c["abs_mid"]),
+                    use_raw_ring=use_raw_primary,
+                )
                 if c["card_val"] == ex["card_val"] and (
                     mid_diff <= int(SAMPLE_RATE_16K * 0.24)
                     or (mid_diff <= int(SAMPLE_RATE_16K * 0.42) and no_valley)
@@ -2029,7 +2149,7 @@ class VoiceSessionProcessor:
                     if gap_samples < int(SAMPLE_RATE_16K * 0.16):
                         max_committed_abs = max(max_committed_abs, word_advance)
                         continue
-                    if gap_samples < int(SAMPLE_RATE_16K * 0.34) and not c["has_distinct_prev_token"] and not self._has_energy_valley_between(prev_mid, abs_mid):
+                    if gap_samples < int(SAMPLE_RATE_16K * 0.34) and not c["has_distinct_prev_token"] and not self._has_energy_valley_between(prev_mid, abs_mid, use_raw_ring=use_raw_primary):
                         max_committed_abs = max(max_committed_abs, word_advance)
                         continue
             elif self._last_emitted_word_info is not None:
@@ -2055,7 +2175,11 @@ class VoiceSessionProcessor:
                     raw_word=c["word"],
                     confidence=conf,
                     source_tag=f"{mode_tag}:{alias_prefix}{c['word']}",
-                    latency_ms=max(res_a["elapsed_ms"], res_b["elapsed_ms"] if res_b else 0.0),
+                    latency_ms=max(
+                        res_a["elapsed_ms"],
+                        res_b["elapsed_ms"] if res_b else 0.0,
+                        res_raw_cc["elapsed_ms"] if res_raw_cc else 0.0,
+                    ),
                 )
             )
 

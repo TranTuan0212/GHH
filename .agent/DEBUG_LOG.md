@@ -1,3 +1,30 @@
+## [2026-12-13] Chống Méo Âm Gió `DPDFNet2` Bằng Định Tuyến `Clean/Raw` Theo SNR + Bù Trễ FIFO `0ms` + Đối Chiếu Âm Gốc (`Smart Raw Cross-Check`)
+- **Triệu chứng thực tế**: Khi bật lọc ồn Discord (`dpdfnet2_16k`), nhiều lá chứa âm gió/bật nhẹ bị méo sang từ OOV ngay cả trong phòng sạch (`"sáu"` → `"cháu"/"chấu"`, `"không"` → `"công"`, `"bốn"` → `"bộ"`, `"ca"` trong `2_ca_48k` → `"ba"`), và `rec_48 + FAN 8dB 16k` bị rớt `14/16`.
+- **Nguyên nhân gốc đã đo bằng bằng chứng (`diag_distortion.py`, `diag_lag_blend.py`)**:
+  1. `DPDFNet2 16k` cắt mất tới **65% năng lượng tần số cao (`> 2.5 kHz`, hệ số còn `0.35x`)** của âm gió `/s/` khi nền phòng sạch/SNR cao.
+  2. `DPDFNet2` có độ trễ khung STFT **+40ms (`640` mẫu @ 16kHz)** và trả về `160` mẫu cho chunk `320` mẫu đầu tiên; dòng cũ `raw_16k = to_denoise[:m]` vừa làm rớt `160` mẫu đầu vừa khiến `_raw_ring` lệch tới `50ms` so với `_clean_ring` (Silero VAD).
+  3. Trong `_eval_window`, `w_lo` chỉ chặn theo `self._last_emitted_end_sample` mà quên `valid_cands[-1]["acoustic_end"]` trong cùng cửa sổ, khiến token ảo ở khoảng lặng cuối chuỗi siêu nhanh `1.34s` (vd `"hai" -2.38` sau `"năm"`) mượn nhầm năng lượng từ `"năm"`.
+- **Cách sửa ĐÚNG ([voice_engine.py](file:///e:/iosapp/voice-worker/voice_engine.py))**:
+  1. **Hàng đợi bù trễ FIFO `_raw_align_buf`** (`640` mẫu cho `dpdfnet*`, `0` cho `gtcrn`): căn `_raw_ring` khớp đúng **`0ms` (`corr=0.9943`)** với `_clean_ring` và không rớt bất kỳ mẫu âm nào.
+  2. **Định tuyến `SNR-Adaptive` (`use_raw_primary`)**: giữ `100% DPDFNet2` (`_clean_ring`) cho Silero VAD & cổng năng lượng/lọc ồn (`0 FP` quạt/thở), nhưng khi nền phòng sạch & giọng rõ (`_bg_initialized and bg_raw < 0.006 and uncomm_room_snr >= 14.0`) thì đưa thẳng `_raw_ring` vào Zipformer ASR (áp dụng cả cho Probe Mode).
+  3. **Đối chiếu âm gốc khi phòng ồn (`Smart Raw Cross-Check`)**: khi đang chạy `DPDFNet2` trong phòng ồn (`not use_raw_primary and uncomm_room_snr >= 4.5`) mà `Cut A` ra `Ngoài 14 lá` hoặc bị `Câu nói chuyện` giữa hơi đọc bài, đối chiếu nhanh trên `_raw_ring` (chỉ cứu khi `_raw_ring` không phải hội thoại và trả lá rõ `lp >= -0.95`, không thuộc `SOLO_CHATTER_PRONE_WORDS`).
+  4. **Chặn mượn năng lượng trong cùng cửa sổ (`prev_end_guard`)**: `w_lo` lấy `max(_last_emitted_end_sample, valid_cands[-1]["acoustic_end"]) + 160` để chặn sạch token ảo ở khoảng lặng sau từ cuối (`repro_0012345 1.34s`).
+- **Đã thử và THẤT BẠI / KHÔNG DÙNG**:
+  - Chỉnh `attenuation_limit_db` (`12/15/18/24 dB`) trên `dpdfnet2.onnx` trong `sherpa-onnx`: hoàn toàn **no-op** (kết quả giống hệt `0.0 dB` từng bit).
+  - Tăng `hotwords_score` từ `1.0 → 1.3`: dù `0 FP` nhưng làm tụt chuỗi lặp `apple_hw` (`6/10 → 4/10` ở `GAP=60ms`, `8/10 → 7/10` ở `GAP=120ms`) → **đã trả về `1.0`**.
+  - Cộng tuyến tính `clean + raw` không căn pha: `DPDFNet2` thay đổi pha (`norm_corr=0.19`) nên không trộn sóng tuyến tính mà chọn luồng nguyên vẹn theo SNR + đối chiếu độc lập.
+- **KHÔNG ĐƯỢC làm lại**: Không tăng `hotwords_score >= 1.3`; không bỏ `_raw_align_buf` `640` mẫu cho `dpdfnet*`; không gọi `use_raw_asr` trong nhánh `probe_mode` (phải dùng `use_raw_primary`).
+- **Kiểm chứng sau chỉnh sửa cuối (toàn bộ 6 bộ test)**:
+  - `bench_random12_repeats.py` (**960 lá sạch**):
+    - **10 ván 12 lá random (`GAP=120ms`)**: `discord` tăng `8/10 → 9/10` (**119/120 = 99.2%**, ngang hệt `apple_hw` `9/10, 99.2%`); `GAP=60ms`: `apple_hw` **8/10 (98.3%)**, `discord` **6/10 (96.7%)**.
+    - **10 ván lặp 2–3 lần (`GAP=120ms`)**: `discord` tăng `4/10 → 6/10` (**115/120 = 95.8%**), `apple_hw` **8/10 (97.5%)**; `GAP=60ms`: `discord` tăng `110 → 114/120 (95.0%)`, `apple_hw` **6/10 (95.8%)**.
+    - Toàn bộ 960 lá: **`0/960 Mơ hồ`**, **`0/960 "cháu"`**, **`0/960 "công"`**, **`0/960 Câu nói chuyện` giả**.
+  - `bench_random12_noisy.py` (**10 ván 12 lá random + quạt ồn thật trên `discord`**): `FAN 12dB` **6/10 (115/120 = 95.8%)**, `FAN 8dB` **6/10 (116/120 = 96.7%)**, **`26 OOV` ồn `0 FP`**, **`Continuous Chatter` ồn `0/12`**.
+  - `bench_voice_worker.py`: `rec_48 16k Discord` **16/16 exact**, `rec_48 + FAN 8dB 16k` tăng **`14/16 → 16/16 EXACT`**, `rec_49 AppleHW` **30/30**, `10s FAN=0 FP`, `10s SILENCE=0 FP`.
+  - `repro_0012345.py`: **6/6 tuyệt đối `7/7 exact=True`** (`1.34s`, `1.55s`, `1.80s` cả `discord` & `apple_hw`).
+  - `bench_v3_fast.py`: `2_ca_48k.wav (discord)` tăng **`8 → 11/11 K` (`0` lần méo `"ba"`)**; `rec_48` / `+FAN8dB` / `0.65x` / `0.75x` **16/16 EXACT**; `rec_45` **20/20**; `rec_32/34/36/37` **12/12**; **`26 OOV` `0 FP`**, **`Continuous Chatter` `0/12`**, **`20s` phòng+thở/đập `0 FP`**, **`10s` quạt `0 FP`**.
+  - `test_e2e_voice_and_top3.py`: **PASSED 100%** (WS + Aliases + Probe Mode).
+
 ## [2026-12-13] Tối Ưu Chuỗi Đọc Nhanh 12 Lá (Đầu Dãy `in_card_sequence`, `"mươi" -> 10` Theo Ngữ Cảnh & Bảo Vệ Đuôi Hơi)
 - **Triệu chứng thực tế (qua stress-test 10 ván 12 lá lặp 2–3 lần `bench_random12_repeats.py`)**:
   1. Từ đầu tiên của dãy (`idx == 0`) bị chặn `Mơ hồ` (`"không"` `-2.01`, `"ca"` `-2.70`, `"chín"` `-2.32 < -2.00`) dù ngay trong cùng cửa sổ đã có 2–3 lá bài rõ phía sau, do `in_card_sequence` chỉ bật khi `len(valid_cands) > 0 or has_recent_context_global`.
