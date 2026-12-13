@@ -43,7 +43,8 @@ function getCardDisplayName(card: string): string {
     case '11': return 'J';
     case '12': return 'Q';
     case '13': return 'K';
-    case '__hidden__': return '0';
+    case '0':
+    case '__hidden__': return '?';
     default: return card;
   }
 }
@@ -99,7 +100,7 @@ const CardChip: React.FC<CardChipProps> = ({ card, size = 'md', scale }) => {
         }}
         className={`inline-flex items-center justify-center border-2 font-black shadow-md leading-none tracking-tight ${colorCls}`}
       >
-        {isHidden ? '0' : raw}
+        {isHidden ? '?' : raw}
       </span>
     );
   }
@@ -113,7 +114,7 @@ const CardChip: React.FC<CardChipProps> = ({ card, size = 'md', scale }) => {
     <span
       className={`inline-flex items-center justify-center shadow-md leading-none tracking-tight ${sizeCls} ${colorCls}`}
     >
-      {isHidden ? '0' : raw}
+      {isHidden ? '?' : raw}
     </span>
   );
 };
