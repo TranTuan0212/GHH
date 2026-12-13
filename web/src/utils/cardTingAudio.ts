@@ -28,33 +28,33 @@ function getAudioContext(): AudioContext | null {
 
 function buildSingleTingBuffer(ctx: AudioContext): AudioBuffer {
   const sampleRate = ctx.sampleRate || 44100;
-  const duration = 0.115;
+  const duration = 0.065; // 65ms sắc gọn, dứt khoát tức thì khi đọc nhanh
   const count = Math.max(1, Math.floor(sampleRate * duration));
   const buffer = ctx.createBuffer(1, count, sampleRate);
   const data = buffer.getChannelData(0);
 
   const f1 = 1760.0; // A6
   const f2 = 3520.0; // A7
-  const attackSamples = Math.max(1, Math.floor(sampleRate * 0.0025));
-  const fadeOutStart = count - Math.max(1, Math.floor(sampleRate * 0.008));
+  const attackSamples = Math.max(1, Math.floor(sampleRate * 0.001));
+  const fadeOutStart = count - Math.max(1, Math.floor(sampleRate * 0.005));
 
   for (let i = 0; i < count; i++) {
     const t = i / sampleRate;
-    let env = Math.exp(-t / 0.032);
+    let env = Math.exp(-t / 0.018);
     if (i < attackSamples) {
       env *= i / attackSamples;
     } else if (i > fadeOutStart) {
       env *= (count - i) / Math.max(1, count - fadeOutStart);
     }
     const wave = 0.74 * Math.sin(2.0 * Math.PI * f1 * t) + 0.24 * Math.sin(2.0 * Math.PI * f2 * t);
-    data[i] = Math.max(-1.0, Math.min(1.0, wave * env * 0.82));
+    data[i] = Math.max(-1.0, Math.min(1.0, wave * env * 0.85));
   }
   return buffer;
 }
 
 function buildRoundCompleteBuffer(ctx: AudioContext): AudioBuffer {
   const sampleRate = ctx.sampleRate || 44100;
-  const duration = 0.26;
+  const duration = 0.19;
   const count = Math.max(1, Math.floor(sampleRate * duration));
   const buffer = ctx.createBuffer(1, count, sampleRate);
   const mix = buffer.getChannelData(0);
@@ -69,8 +69,8 @@ function buildRoundCompleteBuffer(ctx: AudioContext): AudioBuffer {
   ) => {
     const startIdx = Math.floor(startSec * sampleRate);
     const len = Math.floor(lengthSec * sampleRate);
-    const attack = Math.max(1, Math.floor(0.0025 * sampleRate));
-    const fadeOut = Math.max(1, Math.floor(0.008 * sampleRate));
+    const attack = Math.max(1, Math.floor(0.0015 * sampleRate));
+    const fadeOut = Math.max(1, Math.floor(0.006 * sampleRate));
     for (let k = 0; k < len; k++) {
       const idx = startIdx + k;
       if (idx < 0 || idx >= count) continue;
@@ -87,9 +87,9 @@ function buildRoundCompleteBuffer(ctx: AudioContext): AudioBuffer {
   };
 
   // Nhịp 1: C6 (1046.5Hz) + C7 (2093Hz)
-  addBellNote(0.0, 0.115, 1046.5, 2093.0, 0.72, 0.032);
+  addBellNote(0.0, 0.075, 1046.5, 2093.0, 0.74, 0.02);
   // Nhịp 2: E6 (1318.5Hz) + G6 (1568Hz) đi lên tươi sáng
-  addBellNote(0.105, 0.15, 1318.5, 1568.0, 0.84, 0.044);
+  addBellNote(0.07, 0.115, 1318.5, 1568.0, 0.86, 0.03);
 
   for (let i = 0; i < count; i++) {
     mix[i] = Math.max(-1.0, Math.min(1.0, mix[i]));
@@ -178,10 +178,10 @@ function playBuffer(kind: 'single' | 'complete', volume: number): void {
   }
 }
 
-/** Phát 1 tiếng "Ting" trong trẻo khi chốt xong 1 lá bài (khớp App iPhone). */
+/** Phát 1 tiếng "Ting" sắc gọn tức thì khi chốt xong 1 lá bài. */
 export function playCardTing(): void {
   const now = performance.now();
-  if (now - lastSinglePlayedAt < 28) return;
+  if (now - lastSinglePlayedAt < 15) return;
   lastSinglePlayedAt = now;
   playBuffer('single', 0.88);
 }

@@ -1,3 +1,22 @@
+## [2026-12-14] Tối Ưu Tốc Độ Chuông "Ting" Nhanh Gấp Đôi (~112ms Sớm Hơn + Tiếng Sắc 65ms) Không Hồi Quy
+- **Yêu cầu**: Làm tiếng "ting" trên Web kêu nhanh hơn nữa.
+- **Nguyên nhân độ trễ đo được (~420–450ms cũ)**:
+  1. Chờ im lặng 2 tầng cộng dồn: `Silero min_silence_duration = 100ms` + `_quiet_chunks_after_speech = 4 (128ms)` = `228ms`.
+  2. Luôn chạy thừa `Cut B` (`+40–50ms`) kể cả khi đọc rời từng lá lúc xem Live và `Cut A` đã chốt rõ `96–99%`.
+  3. Chuông `Ting` trên Web ngân `115ms` (`decay 32ms`, cooldown `28ms`).
+- **Đã thử & ĐIỀU CHỈNH (KHÔNG ĐƯỢC làm lại)**:
+  - Hạ `min_silence_duration = 0.06s` làm cắt nhầm khoảng lặng ngắn trong từ đọc cực chậm `rec_48 0.65x` (`16/16 → 13/16`) và để đuôi âm tiết lọt vào cập nhật `_bg_raw_rms` (`0.017 → 0.034`) kéo `FAN 8dB` tụt `7/10 → 4/10`.
+  - Đặt `_quiet_chunks_after_speech = 2` cho `apple_hw` (không có bộ lọc mượt `dpdfnet2`) làm `rec_48 0.65x (apple_hw)` tụt `14/16` và `2_ca_48k (apple_hw)` lọt 1 chữ ảo `'0'`.
+- **Cách sửa ĐÚNG ([voice_engine.py](file:///e:/iosapp/voice-worker/voice_engine.py), [cardTingAudio.ts](file:///e:/iosapp/web/src/utils/cardTingAudio.ts))**:
+  1. Giữ `Silero min_silence_duration = 0.10s`, tách riêng bộ đếm im lặng liên tục `_quiet_chunks_total >= 6` (`192ms`) mới cho cập nhật `_bg_raw_rms` (chặn tuyệt đối đuôi giọng làm sai nền ồn phòng).
+  2. Đặt `pause_quiet_target = 2` (`64ms`, tiết kiệm `64ms`) cho luồng `Discord` đã lọc mượt (`self.denoiser is not None`), giữ `4` (`128ms`) cho `apple_hw`.
+  3. Thêm `skip_redundant_cut_b` cho từ đơn đọc rời rõ nét (`is_final_pause`, `!has_recent_context`, `1` từ, `avg_lp >= -0.45`, cửa sổ `<= 0.95s`) → hạ trực tiếp `avg_decode_ms` từ `~80ms → 32.2ms` (nhanh gấp 2.5×).
+  4. Rút gọn `Ting` đơn trên Web xuống **`65ms`** (`attack 1ms`, `decay 18ms`, cooldown `15ms`) và `Ting-Ting` xuống `190ms`; build sẵn `web/dist/` kèm commit để VPS deploy 0.1s không cần build lại.
+- **Kiểm chứng sau chỉnh sửa cuối**:
+  - `2s-spaced`: **`13/13`**, **`avg_decode_ms = 32.2ms`**, `total_server_ms = 308.3ms` (nhanh hơn `~112ms` server + `50ms` đuôi chuông).
+  - **`FAN 12dB`**: lập kỷ lục mới **`9/10` (`119/120 = 99.2%`)**, `26 OOV = 0 FP`, `Chatter = 0/12`; **`FAN 8dB`**: **`7/10` (`97.5%`)**, `0 FP`.
+  - `rec_48` / `+FAN8dB` / `0.65x` / `0.75x`: **16/16 EXACT** (cả `discord` & `apple_hw`); `rec_49`: **30/30 EXACT**; `AUDIO_1`: **12/12**; `0012345 (discord)`: **3/3 (7/7)**; `26 OOV = 0 FP`, `Chatter = 0/12`, `20s phòng = 0 FP`, `10s quạt = 0 FP`; `E2E WebSocket`: **PASS 100%**; `web` (`tsc && vite build`): **PASS 0 lỗi (`5.84s`)**.
+
 ## [2026-12-14] Thêm Chuông "Ting" Đơn & "Ting-Ting" Hoàn Tất Trên Web Server1 (`web/src/utils/cardTingAudio.ts`)
 - **Yêu cầu**: Phát tiếng chuông "ting" trên Web mỗi khi đọc/nhập xong số (và "ting-ting" khi ra bảng Top 3) giống hệt App trên điện thoại.
 - **Triển khai (`server1-local` → `trantuan2/server1:main`)**:

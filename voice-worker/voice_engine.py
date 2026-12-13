@@ -879,6 +879,7 @@ class VoiceSessionProcessor:
         self._speech_trigger_sample = 0
         self._last_speech_sample = 0
         self._quiet_chunks_after_speech = 0
+        self._quiet_chunks_total = 0
         self._chunks_since_last_decode = 0
         self._committed_until_sample = 0
         self._last_emitted_end_sample = 0
@@ -1199,7 +1200,14 @@ class VoiceSessionProcessor:
             else:
                 is_chunk_speech = energy_hold
 
-            # Update delayed pre-filter & post-filter noise floor ONLY during quiet non-speech
+            # Track sustained silence (>= 6 chunks = 192ms) before updating noise floor so fast 64ms pause finalize
+            # NEVER lets decaying speech tails poison `_bg_raw_rms` under heavy fan noise!
+            if is_chunk_speech or energy_hold or self._speech_active:
+                self._quiet_chunks_total = 0
+            else:
+                self._quiet_chunks_total += 1
+
+            # Update delayed pre-filter & post-filter noise floor ONLY during sustained quiet non-speech
             self._noise_delay_clean.append(c_rms)
             self._noise_delay_guard.append(g_rms)
             self._noise_delay_raw.append(r_rms)
@@ -1207,7 +1215,7 @@ class VoiceSessionProcessor:
                 dc = self._noise_delay_clean.pop(0)
                 dg = self._noise_delay_guard.pop(0)
                 dr = self._noise_delay_raw.pop(0)
-                if not is_chunk_speech and not energy_hold and not self._speech_active:
+                if not is_chunk_speech and not energy_hold and not self._speech_active and self._quiet_chunks_total >= 6:
                     if not self._bg_initialized:
                         self._bg_clean_rms = max(0.0004, dc)
                         self._bg_guard_rms = max(0.0004, dg)
@@ -1243,8 +1251,10 @@ class VoiceSessionProcessor:
                 self._quiet_chunks_after_speech += 1
                 self._chunks_since_last_decode += 1
 
-                # FAST PAUSE FINALIZE: after 4 quiet chunks (~128ms) finalize trailing word(s) immediately!
-                if self._quiet_chunks_after_speech >= 4:
+                # FAST PAUSE FINALIZE: 2 quiet chunks (~64ms) on denoised Discord stream (smooth tail, ~112ms faster Ting!)
+                # and 4 quiet chunks (~128ms) on unsmoothed apple_hw (preserves 16/16 on 0.65x slow speech & 11/11 0-phantom on 2_ca_48k).
+                pause_quiet_target = 2 if self.denoiser is not None else 4
+                if self._quiet_chunks_after_speech >= pause_quiet_target:
                     events.extend(self._decode_and_commit(is_final_pause=True))
                     self._speech_active = False
                     self._quiet_chunks_after_speech = 0
@@ -2237,10 +2247,24 @@ class VoiceSessionProcessor:
             use_guard_clean=dpdf_crushed,
         )
 
+        # Fast-path for crisp isolated single-card utterances (e.g. Live reading ~2s/card):
+        # When Cut A already decoded 1 crystal-clear card (avg_lp >= -0.45, <= 0.95s window),
+        # skip the redundant 2nd Cut B Zipformer pass to save ~40ms end-to-end Ting latency!
+        skip_redundant_cut_b = (
+            is_final_pause
+            and not has_recent_context
+            and res_a["chatter_reason"] is None
+            and len(res_a["dec_words"]) == 1
+            and len(res_a["valid_cands"]) == 1
+            and (win_end - win_start_a) <= int(SAMPLE_RATE_16K * 0.95)
+            and res_a["valid_cands"][0]["word"] not in SOLO_CHATTER_PRONE_WORDS
+            and ((not res_a["valid_cands"][0]["has_lp"]) or res_a["valid_cands"][0]["avg_lp"] >= -0.45)
+        )
+
         # Compute complementary 50%-shifted Cut B start (never reach deep back into already-committed words,
         # and NEVER slice into the consonant onset of the first uncommitted word spotted by Cut A!)
         win_start_b: Optional[int] = None
-        if not force_isolated:
+        if not force_isolated and not skip_redundant_cut_b:
             prev_guard = (self._last_emitted_word_info[1] + 960) if self._last_emitted_word_info is not None else 0
             commit_floor = max(
                 self._ring_base_sample,
