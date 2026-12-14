@@ -44,7 +44,8 @@ public class CameraManager: NSObject, ObservableObject {
     private var videoDeviceInput: AVCaptureDeviceInput?
     private let videoDataOutput = AVCaptureVideoDataOutput()
     private let sessionQueue = DispatchQueue(label: "com.slomo.camera.sessionQueue")
-    private let videoOutputQueue = DispatchQueue(label: "com.slomo.video.outputQueue", qos: .userInteractive)
+    // Hạ QoS từ .userInteractive -> .userInitiated để tránh ép luồng đẩy frame 120fps chạy liên tục trên nhân CPU P-core tốn nhiệt
+    private let videoOutputQueue = DispatchQueue(label: "com.slomo.video.outputQueue", qos: .userInitiated)
 
     private var streamEpochOffset: TimeInterval?
 
@@ -578,15 +579,24 @@ public class CameraManager: NSObject, ObservableObject {
     /// Cấu hình RTMP ingest + stream key trước khi bấm Start Live. App iOS lấy 2 giá trị này từ
     /// POST /api/stream/start (server trả `rtmpIngestUrl` + `streamKey` qua field session.streamKey).
     /// Trước đây có fallback "rtmp://localhost:1935/live" làm crash qua 5G — đã bỏ.
-    public func configureRtmp(serverHost: String, port: Int = 1935, streamKey: String) {
+    public func configureRtmp(serverHost: String, port: Int = 1935, streamKey: String, rebuildSession: Bool = true) {
         // Nếu server trả về host chỉ là "localhost" mà thiết bị đang ngoài mạng LAN (5G), vẫn cho qua
         // nhưng sẽ fail ở startLive() — error delegate sẽ báo lên UI. Không tự ý đổi sang IP khác.
         self.rtmpIngestUrl = "rtmp://\(serverHost):\(port)/live/"
         self.streamKey = streamKey
-        rebuildLiveSession()
+        if rebuildSession {
+            rebuildLiveSession()
+        }
     }
 
     private func rebuildLiveSession() {
+        // Đóng sạch phiên LFLiveSession cũ trước khi dựng mới để không rò rỉ VTCompressionSession gây tốn RAM/nhiệt
+        if let oldSession = liveSession {
+            oldSession.delegate = nil
+            oldSession.stopLive()
+            oldSession.running = false
+            liveSession = nil
+        }
         // QUAN TRỌNG — FIX CRASH: LFLiveKit ném NSException ('audioConfiguration is nil') nếu truyền nil.
         // Luôn truyền dummy LFLiveAudioConfiguration.default() NHƯNG dùng captureType: .inputMaskVideo
         // và KHÔNG kích hoạt AVAudioSession (.playAndRecord) vì Server dùng `-an` (lọc bỏ âm thanh).
@@ -778,7 +788,9 @@ public class CameraManager: NSObject, ObservableObject {
     }
 
     public func setupCamera(completion: @escaping (Bool) -> Void) {
-        startMotionUpdates()
+        if !isStreamingAtomic && !isConnecting {
+            startMotionUpdates()
+        }
         // Cố ý KHÔNG gọi requestAudioPermissionIfNeeded() để không kích hoạt AVAudioSession .playAndRecord gây nóng máy
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
@@ -849,22 +861,22 @@ public class CameraManager: NSObject, ObservableObject {
                             continue
                         }
 
-                        // Ưu tiên định dạng Unbinned (không gộp pixel) để giữ độ sắc nét quang học tối đa
-                        if !format.isVideoBinned {
-                            score += 50
+                        // Ưu tiên định dạng Binned (gộp 2x2 pixel ngay trên cảm biến phần cứng) để giảm mạnh nhiệt cụm camera/ISP
+                        // và giảm nhiễu hạt trong phòng tối ở 120fps (nếu máy không có Binned ở độ phân giải đó vẫn tự rơi về Unbinned).
+                        if format.isVideoBinned {
+                            score += 80
                         }
 
-                        // Ưu tiên format ISP thế hệ mới (hỗ trợ dải màu rộng P3_D65 + Full Range 420f + maxISO cao ở cuối danh sách)
+                        // Ưu tiên format SDR 8-bit 420v + sRGB nhẹ nhất (không cộng maxISO để tránh ép chọn pipeline ISP nặng ở cuối mảng)
                         if format.supportedColorSpaces.contains(.sRGB) {
                             score += 30
                         }
                         if isVideoRange8Bit {
                             score += 40
                         }
-                        score += Int64(format.maxISO / 100.0)
 
-                        // Dùng >= để lấy format hiện đại nhất ở cuối mảng device.formats của Apple
-                        if score >= bestScore {
+                        // Dùng > để lấy format SDR Binned chuẩn nhẹ đầu tiên thay vì format đa tầng nặng ở cuối mảng device.formats
+                        if score > bestScore {
                             bestScore = score
                             bestFormat = format
                         }
@@ -941,8 +953,8 @@ public class CameraManager: NSObject, ObservableObject {
 
             self.captureSession.beginConfiguration()
 
-            // Giữ nguyên quản lý màu tự động chuẩn của iOS (VideoToolbox sẽ tự quy đổi sang BT.709 bằng phần cứng)
-            self.captureSession.automaticallyConfiguresCaptureDeviceForWideColor = true
+            // Tắt tự động bật Wide Color P3 để khớp trực tiếp .sRGB, tránh ISP dựng pipeline màu rộng gây nóng
+            self.captureSession.automaticallyConfiguresCaptureDeviceForWideColor = false
 
             // Không để preset .high/.medium giới hạn activeFormat HFR. inputPriority cho phép
             // activeFormat 120/240fps của camera quyết định cấu hình capture thực tế.
@@ -1150,6 +1162,7 @@ public class CameraManager: NSObject, ObservableObject {
         self.sessionAttemptId += 1
         let attemptId = self.sessionAttemptId
         self.pauseMotionUpdates()
+        self.lockWhiteBalanceForLive()
 
         let stream = LFLiveStreamInfo()
         stream.url = url
@@ -1218,15 +1231,43 @@ public class CameraManager: NSObject, ObservableObject {
             self.liveSession?.running = false
             self.isConnecting = false
             self.isStreaming = false
-            // Khôi phục gia tốc kế nếu camera vẫn đang mở để căn khung hình cho lần live kế tiếp
+            // Khôi phục gia tốc kế & cân bằng trắng tự động (nếu không khóa nét) khi dừng Live
             if self.captureSession.isRunning {
                 self.startMotionUpdates()
+                if !self.isFocusLocked {
+                    self.restoreAutoWhiteBalance()
+                }
             }
         }
         if Thread.isMainThread {
             doStop()
         } else {
             DispatchQueue.main.async(execute: doStop)
+        }
+    }
+
+    /// Khóa cân bằng trắng khi bắt đầu Live để ISP không phải tính lại AWB 120 lần/giây mỗi khi tay chia bài lướt qua
+    private func lockWhiteBalanceForLive() {
+        sessionQueue.async { [weak self] in
+            guard let self = self, let device = self.videoDeviceInput?.device else { return }
+            guard device.isWhiteBalanceModeSupported(.locked), device.whiteBalanceMode != .locked else { return }
+            do {
+                try device.lockForConfiguration()
+                device.whiteBalanceMode = .locked
+                device.unlockForConfiguration()
+            } catch {}
+        }
+    }
+
+    private func restoreAutoWhiteBalance() {
+        sessionQueue.async { [weak self] in
+            guard let self = self, let device = self.videoDeviceInput?.device else { return }
+            guard device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) else { return }
+            do {
+                try device.lockForConfiguration()
+                device.whiteBalanceMode = .continuousAutoWhiteBalance
+                device.unlockForConfiguration()
+            } catch {}
         }
     }
 

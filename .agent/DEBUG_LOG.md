@@ -1,3 +1,17 @@
+## [2026-12-14] Tắt Hẳn GPS & Tối Ưu Tản Nhiệt Tầng Cảm Biến/GPU/CPU Cho App Live Server 1 (`Binned`, `.fullScreen`, `.userInitiated`, Khóa AWB)
+- **Yêu cầu & Nguyên nhân gốc**: Người dùng muốn tắt hoàn toàn GPS và loại bỏ mọi nguồn sinh nhiệt còn sót lại ngay cả khi đã dùng máy khác phát Wi-Fi cho iPhone Live. Qua kiểm tra mã nguồn phát hiện 6 nguồn nhiệt thực tế:
+  1. `LocationManager` vẫn khởi tạo `CLLocationManager` và đánh thức chip GNSS mỗi 120s (`Info.plist` vẫn giữ `UIBackgroundModes: location`).
+  2. `BlackScreenManager.show()` dùng `.overFullScreen` khiến GPU/CoreAnimation tiếp tục composite cây SwiftUI phía dưới màn hình đen.
+  3. `videoOutputQueue` đặt `qos: .userInteractive` ép luồng đẩy frame 120fps chạy liên tục trên nhân P-core.
+  4. `selectBestHFRFormat` ưu tiên `!format.isVideoBinned` (Unbinned) + `maxISO` lớn nhất, bắt cảm biến CMOS & ISP chạy pipeline nặng nhất ở 120fps; `automaticallyConfiguresCaptureDeviceForWideColor = true` xung đột với `.sRGB`.
+  5. `toggleLive()` gọi đúp `rebuildLiveSession()` 2 lần liên tiếp mà không đóng phiên `LFLiveSession` cũ; AWB chạy liên tục 120fps khi chưa Khóa Nét.
+- **Thay đổi (`E:\iosapp`, nhánh `server1-local`)**:
+  1. `ios/SloMoLive/LocationManager.swift`, `ContentView.swift`, `Info.plist`: Chuyển `LocationManager` thành stub rỗng (không khởi tạo `CLLocationManager`, không xin quyền/timer), gỡ sạch mọi gọi GPS & chip GPS trong `ContentView.swift`, bỏ `<string>location</string>` khỏi `UIBackgroundModes` (giữ `<string>audio</string>` cho phím cứng âm lượng).
+  2. `ios/SloMoLive/ContentView.swift`: Đổi `BlackScreenManager` sang `modalPresentationStyle = .fullScreen` để UIKit ngắt hẳn cây SwiftUI khỏi GPU compositor khi bật màn đen; truyền `rebuildSession: false` trong `configureRtmp(...)` để chỉ dựng `LFLiveSession` đúng 1 lần.
+  3. `ios/SloMoLive/CameraManager.swift`: Hạ `videoOutputQueue` xuống `qos: .userInitiated`; đóng sạch `oldSession` trong `rebuildLiveSession()`; tắt `automaticallyConfiguresCaptureDeviceForWideColor = false`; chuyển `selectBestHFRFormat` ưu tiên cảm biến **`Binned`** (`format.isVideoBinned`, bỏ cộng điểm `maxISO`, dùng `score > bestScore`, vẫn tự rơi về Unbinned nếu máy không có Binned); tự khóa AWB (`lockWhiteBalanceForLive()`) khi bắt đầu Live & khôi phục khi dừng Live; tránh bật lại `startMotionUpdates()` khi đang Live.
+- **Kiểm chứng**:
+  - Swift 5 Lexer + XML `Info.plist` + Functional/Regression Audit (`audit_ios_thermal_v3.py`) trên đủ `8/8` file Swift + `Info.plist`: **PASS 100%** (0 BOM, 0 `CLLocationManager`, giữ nguyên Zoom camera trực tiếp `1x–4x`, `.inputMaskVideo`, `layer.session = nil`, `stopCameraSession()`, ping `15s`). *(Chưa build Xcode/Codemagic trên Windows.)*
+
 ## [2026-12-14] Gỡ Ping Nhiệt Kế, Giữ Zoom Camera Trực Tiếp (1x–4x Nét Gốc), Giữ Số/KQ Khi Bấm Xong Phiên & Dừng Mic Khi Hiện Kết Quả (Server 1)
 - **Yêu cầu & Nguyên nhân gốc**:
   1. Gỡ bỏ theo dõi/chip nhiệt kế `thermalState` ở bản `37e8696` theo yêu cầu người dùng; giữ nguyên điều khiển thu phóng trực tiếp camera iPhone từ Web (`1x–4x`, gán trực tiếp bỏ `ramp()`, debounce `200ms`, không re-render khi màn hình đen) để không vỡ nét trên luồng Live 480p.

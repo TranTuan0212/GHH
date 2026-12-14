@@ -41,7 +41,6 @@
 	<string>Ứng dụng cần vị trí GPS liên tục để ghi nhận toạ độ thiết bị đo.</string>
 	<key>UIBackgroundModes</key>
 	<array>
-		<string>location</string>
 		<string>audio</string>
 	</array>
 	<key>UILaunchScreen</key>

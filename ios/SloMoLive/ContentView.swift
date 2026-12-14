@@ -81,7 +81,6 @@ struct CameraPreviewView: UIViewRepresentable {
 struct ContentView: View {
     @StateObject private var cameraManager = CameraManager()
     @StateObject private var networkManager = NetworkManager.shared
-    @StateObject private var locationManager = LocationManager.shared
     @StateObject private var networkMonitor = NetworkMonitor.shared
     @StateObject private var roiSync = RoiSyncManager.shared
 
@@ -232,7 +231,6 @@ struct ContentView: View {
                     })
                     .edgesIgnoringSafeArea(.all)
                     .onAppear {
-                        locationManager.requestPermissions()
                         cameraManager.setupCamera { _ in }
                         roiSync.start()
                     }
@@ -333,7 +331,6 @@ struct ContentView: View {
         }
         .onAppear {
             if networkManager.isAuthenticated {
-                locationManager.requestPermissions()
                 cameraManager.setupCamera { _ in }
                 networkManager.fetchUserProfile()
             }
@@ -362,7 +359,6 @@ struct ContentView: View {
             // Thoát/ẩn app ra ngoài -> đăng xuất ngay để lần mở lại luôn hiện màn hình đăng nhập
             if cameraManager.isStreaming || cameraManager.isConnecting {
                 cameraManager.stopLiveStream()
-                locationManager.stopTracking()
                 networkManager.stopStream()
             }
             if isFakeLocked {
@@ -470,9 +466,6 @@ extension ContentView {
                 StatusChip(text: String(format: "Q:%.2f", cameraManager.selectedQuality), color: .purple)
                 StatusChip(text: "\(cameraManager.selectedBitrateMbps)M", color: .mint)
                 StatusChip(icon: net.icon, text: net.text, color: net.color)
-                if locationManager.lastKnownLocation != nil {
-                    StatusChip(icon: "location.fill", color: .green)
-                }
             }
 
             HStack(spacing: 4) {
@@ -802,7 +795,6 @@ extension ContentView {
     private func toggleLive() {
         if cameraManager.isStreaming || cameraManager.isConnecting {
             cameraManager.stopLiveStream()
-            locationManager.stopTracking()
             networkManager.stopStream()
         } else {
             networkManager.startStream { ok in
@@ -832,12 +824,8 @@ extension ContentView {
                 let host = String(parts[0])
                 let port = parts.count > 1 ? Int(parts[1]) ?? 1935 : 1935
                 DispatchQueue.main.async {
-                    self.cameraManager.configureRtmp(serverHost: host, port: port, streamKey: key)
+                    self.cameraManager.configureRtmp(serverHost: host, port: port, streamKey: key, rebuildSession: false)
                     self.cameraManager.startLiveStream()
-                    self.locationManager.onGpsUpdated = { lat, lng in
-                        self.networkManager.sendGPS(lat: lat, lng: lng)
-                    }
-                    self.locationManager.startTracking()
                     self.showFakeBlackScreen()
                 }
             }
@@ -945,7 +933,8 @@ final class BlackScreenManager {
             }
 
             let vc = BlackViewController()
-            vc.modalPresentationStyle = .overFullScreen
+            // Dùng .fullScreen thay vì .overFullScreen để UIKit ngắt hẳn cây SwiftUI bên dưới khỏi GPU compositor khi live ẩn -> mát máy hơn
+            vc.modalPresentationStyle = .fullScreen
             vc.modalPresentationCapturesStatusBarAppearance = true
             self.presentedVC = vc
 
@@ -959,7 +948,7 @@ final class BlackScreenManager {
 
             UIScreen.main.brightness = 0.0
             UIApplication.shared.isIdleTimerDisabled = true
-            print("[BlackScreenManager] Màn hình đen ON (overFullScreen trên cửa sổ chính)")
+            print("[BlackScreenManager] Màn hình đen ON (fullScreen — ngắt GPU màn dưới)")
 
             // Trả lại độ sáng cũ nếu app chuẩn bị ra khỏi foreground (tránh màn hình chính bị tối thui)
             self.resignObserver = NotificationCenter.default.addObserver(
@@ -1828,7 +1817,6 @@ extension ContentView {
                     networkManager.loginMobile(username: usernameInput, password: passwordInput) { success in
                         if success {
                             showRealLogin = false
-                            locationManager.requestPermissions()
                             cameraManager.setupCamera { _ in }
                         }
                     }
