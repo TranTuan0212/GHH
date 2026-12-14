@@ -1143,12 +1143,11 @@ export const App: React.FC = () => {
     setUser(null);
   };
 
-  // Finish round callback (resets cards & DVR frame buffer for this room + wipes all AI snapshots from RAM)
+  // Finish round callback (chỉ reset bộ đệm DVR/HLS và ảnh AI; GIỮ NGUYÊN số & kết quả Top 3 trên Web cho tới khi điện thoại bấm Làm mới)
   const handleFinishRound = () => {
     const targetRoom = currentRoomIdRef.current || currentRoomId;
     if (socket) {
       socket.emit('finish_round', { roomId: targetRoom });
-      socket.emit('live_remote_card', { action: 'CLEAR', roomId: targetRoom, source: 'WEB' });
     }
     clearAllAiSnapshots();
     setFinishRoundTrigger((prev) => prev + 1);

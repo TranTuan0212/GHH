@@ -113,6 +113,10 @@ function applyRoundResultUpdate(targetRoomId: string, data: any): LiveRoundResul
 
   roomRoundResults.set(targetRoomId, payload);
   io.to(`room_${targetRoomId}`).emit('round_result_updated', payload);
+  // Khi bảng kết quả Top 3 đã hiện lên -> báo dừng mic ngay cho mọi máy đang stream /ws/voice trong phòng (hỗ trợ cả chế độ 2 máy Mic rời)
+  try {
+    voiceRelay?.notifyRoundResultStopMic(targetRoomId);
+  } catch {}
   console.log(
     `[LiveSync] 🏆 Top 3 updated room=${targetRoomId} game=${payload.gameType} top=${topPlayers.map((p) => `#${p.rank}:${p.name}(${p.resultTitle})`).join(', ')}`
   );
@@ -126,12 +130,7 @@ const voiceRelay = attachVoiceWebSocketRelay(server, io, {
     const next = [...prev, val].slice(-120);
     roomLiveCards.set(ev.roomId, next);
     roomLiveCardsUpdatedAt.set(ev.roomId, Date.now());
-    // Bảo vệ bảng Top 3 trong 2.5s sau khi App Nhập vừa chốt kết quả để 1 từ dư cuối hơi KHÔNG xóa mất Top 3 trên Web
-    const existingRes = roomRoundResults.get(ev.roomId);
-    if (existingRes && Date.now() - existingRes.timestamp > 2500) {
-      roomRoundResults.delete(ev.roomId);
-      io.to(`room_${ev.roomId}`).emit('round_result_cleared', { roomId: ev.roomId });
-    }
+    // Cố ý KHÔNG tự xóa roomRoundResults ở đây: giữ nguyên kết quả & số trên Web cho tới khi điện thoại bấm Làm mới.
   },
   onMicStatusChanged: (status) => {
     roomVoiceMicStatus.set(status.roomId, status);
@@ -335,9 +334,14 @@ app.post('/api/voice/round-result/clear', authMiddleware, (req: AuthRequest, res
   if (user.role !== 'ADMIN' && user.id !== targetRoomId) {
     return res.status(403).json({ error: 'Forbidden' });
   }
+  if (req.body?.clearCards === true) {
+    roomLiveCards.set(targetRoomId, []);
+    roomLiveCardsUpdatedAt.set(targetRoomId, Date.now());
+    io.to(`room_${targetRoomId}`).emit('cards_cleared', { roomId: targetRoomId });
+  }
   roomRoundResults.delete(targetRoomId);
   io.to(`room_${targetRoomId}`).emit('round_result_cleared', { roomId: targetRoomId });
-  res.json({ ok: true, roomId: targetRoomId });
+  res.json({ ok: true, roomId: targetRoomId, clearedCards: req.body?.clearCards === true });
 });
 
 // Quản lý Từ Đồng Âm Riêng Theo Phòng ("Học 10 lần lưu lên Server1" thay cho Khóa Giọng Chủ)
@@ -991,10 +995,8 @@ io.on('connection', (socket) => {
     const targetRoomId = (user.role === 'ADMIN' && data?.roomId) ? data.roomId : user.id;
     if (!canControlRoom(targetRoomId)) return;
 
-    db.clearCardEntries(targetRoomId);
-    roomLiveCards.set(targetRoomId, []);
-    roomRoundResults.delete(targetRoomId);
-
+    // Xong phiên trên Web chỉ làm mới bộ đệm video Replay (HLS/RAM) & nhảy về Live;
+    // GIỮ NGUYÊN dãy số (roomLiveCards) và bảng kết quả Top 3 (roomRoundResults) cho tới khi bấm Làm mới trên điện thoại.
     const liveSession = db.getActiveStream(targetRoomId);
     const latestSession = db.getLatestStream(targetRoomId);
 
@@ -1015,8 +1017,6 @@ io.on('connection', (socket) => {
 
     const ts = Date.now();
     io.to(`room_${targetRoomId}`).emit('round_finished', { roomId: targetRoomId, timestamp: ts });
-    io.to(`room_${targetRoomId}`).emit('cards_cleared', { roomId: targetRoomId });
-    io.to(`room_${targetRoomId}`).emit('round_result_cleared', { roomId: targetRoomId });
   });
 
 

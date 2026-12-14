@@ -123,40 +123,8 @@ public class CameraManager: NSObject, ObservableObject {
     @Published public var exposureBiasLevel: Int = 1
     @Published public var exposureBiasText: String = "+0.7 EV ☀️"
 
-    /// Mức thu phóng ống kính camera hiện tại (1.0x - 6.0x, điều khiển từ xa từ Web hoặc trực tiếp)
+    /// Mức thu phóng ống kính camera hiện tại (1.0x - 4.0x, điều khiển từ xa từ Web)
     @Published public var currentZoomFactor: CGFloat = 1.0
-
-    /// Trạng thái nhiệt độ phần cứng iPhone (chỉ giám sát & cảnh báo, KHÔNG tự hạ 1080p120 hay bitrate)
-    @Published public private(set) var thermalState: ProcessInfo.ThermalState = ProcessInfo.processInfo.thermalState
-
-    public static func thermalCode(for state: ProcessInfo.ThermalState) -> String {
-        switch state {
-        case .nominal: return "nominal"
-        case .fair: return "fair"
-        case .serious: return "serious"
-        case .critical: return "critical"
-        @unknown default: return "nominal"
-        }
-    }
-
-    public var thermalStateShortLabel: String {
-        switch thermalState {
-        case .nominal: return "Mát"
-        case .fair: return "Ấm"
-        case .serious: return "Nóng"
-        case .critical: return "Quá nhiệt"
-        @unknown default: return "Mát"
-        }
-    }
-
-    /// Đồng bộ lại trạng thái nhiệt mới nhất ra UI khi vừa tắt màn hình đen
-    public func syncThermalStateToUI() {
-        let latest = ProcessInfo.processInfo.thermalState
-        RoiSyncManager.shared.currentThermalState = CameraManager.thermalCode(for: latest)
-        DispatchQueue.main.async { [weak self] in
-            self?.thermalState = latest
-        }
-    }
 
     /// Thông số chi tiết hiển thị trực tiếp lên màn hình app để đối chiếu (iPhone 13 vs 14 Pro Max)
     @Published public var debugFormatInfo: String = ""
@@ -362,7 +330,6 @@ public class CameraManager: NSObject, ObservableObject {
     public override init() {
         super.init()
         CameraManager.current = self
-        RoiSyncManager.shared.currentThermalState = CameraManager.thermalCode(for: ProcessInfo.processInfo.thermalState)
         setupCameraSystemObservers()
         setupNetworkAutoReconnectObserver()
     }
@@ -384,33 +351,11 @@ public class CameraManager: NSObject, ObservableObject {
             name: AVCaptureDevice.subjectAreaDidChangeNotification,
             object: nil
         )
-        nc.addObserver(
-            self,
-            selector: #selector(handleThermalStateDidChange),
-            name: ProcessInfo.thermalStateDidChangeNotification,
-            object: nil
-        )
     }
 
     private func removeCameraSystemObservers() {
         let nc = NotificationCenter.default
         nc.removeObserver(self, name: AVCaptureDevice.subjectAreaDidChangeNotification, object: nil)
-        nc.removeObserver(self, name: ProcessInfo.thermalStateDidChangeNotification, object: nil)
-    }
-
-    @objc private func handleThermalStateDidChange(notification: Notification) {
-        let state = ProcessInfo.processInfo.thermalState
-        let code = CameraManager.thermalCode(for: state)
-        RoiSyncManager.shared.currentThermalState = code
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
-            if !BlackScreenManager.shared.isActive {
-                self.thermalState = state
-            }
-        }
-        #if DEBUG
-        print("[CameraManager] 🌡️ ThermalState changed -> \(code)")
-        #endif
     }
 
     private func setupNetworkAutoReconnectObserver() {

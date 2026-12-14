@@ -102,6 +102,28 @@ function attachVoiceWebSocketRelay(server, io, hooks) {
         });
         return true;
     };
+    // Gửi lệnh dừng mic trực tiếp xuống các iPhone đang stream /ws/voice trong phòng khi đã hiện bảng kết quả
+    const notifyRoundResultStopMic = (roomId) => {
+        const set = activeMicSocketsByRoom.get(roomId);
+        if (!set || set.size === 0)
+            return 0;
+        const payload = JSON.stringify({
+            type: 'round_result_stop_mic',
+            roomId,
+            message: 'Đã hiện bảng kết quả — tự động dừng mic.'
+        });
+        let sent = 0;
+        for (const ws of Array.from(set)) {
+            try {
+                if (ws.readyState === ws_1.WebSocket.OPEN) {
+                    ws.send(payload);
+                    sent += 1;
+                }
+            }
+            catch { }
+        }
+        return sent;
+    };
     wssVoice.on('connection', (clientWs, req) => {
         const parsedUrl = new url_1.URL(req.url || '/ws/voice', 'http://localhost');
         const authHeader = (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
@@ -314,5 +336,5 @@ function attachVoiceWebSocketRelay(server, io, hooks) {
         clientWs.on('close', cleanup);
         clientWs.on('error', cleanup);
     });
-    return { handleUpgrade };
+    return { handleUpgrade, notifyRoundResultStopMic };
 }

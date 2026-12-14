@@ -448,20 +448,9 @@ extension ContentView {
 
 
 
-    private var thermalChipInfo: (text: String, color: Color)? {
-        switch cameraManager.thermalState {
-        case .nominal: return nil
-        case .fair: return ("Ấm", .yellow)
-        case .serious: return ("Nóng", .orange)
-        case .critical: return ("Quá nhiệt", .red)
-        @unknown default: return nil
-        }
-    }
-
-    /// Thẻ trạng thái trên cùng: LIVE · FPS · bitrate · mạng · nhiệt · GPS + hạn dùng / user / mode.
+    /// Thẻ trạng thái trên cùng: LIVE · FPS · bitrate · mạng · GPS + hạn dùng / user / mode.
     private var liveStatusCard: some View {
         let net = networkChipInfo
-        let therm = thermalChipInfo
         let remaining = networkManager.getRemainingTimeText()
         let remainingColor: Color = remaining.contains("hết hạn") ? .red : .green
         return VStack(alignment: .leading, spacing: 6) {
@@ -481,9 +470,6 @@ extension ContentView {
                 StatusChip(text: String(format: "Q:%.2f", cameraManager.selectedQuality), color: .purple)
                 StatusChip(text: "\(cameraManager.selectedBitrateMbps)M", color: .mint)
                 StatusChip(icon: net.icon, text: net.text, color: net.color)
-                if let therm = therm {
-                    StatusChip(icon: "thermometer.medium", text: therm.text, color: therm.color)
-                }
                 if locationManager.lastKnownLocation != nil {
                     StatusChip(icon: "location.fill", color: .green)
                 }
@@ -1062,7 +1048,6 @@ final class BlackScreenManager {
                 }
             }
             self.detachedSession = nil
-            CameraManager.current?.syncThermalStateToUI()
             UIScreen.main.brightness = self.previousBrightness
             UIApplication.shared.isIdleTimerDisabled = false
             VolumeObserver.shared.resetVolumeSliderToMid()
@@ -1278,8 +1263,6 @@ public class RoiSyncManager: ObservableObject {
     public var isStreaming: Bool = false
     /// Bitrate tối đa đang cấu hình cho encoder (Mbps), CameraManager cập nhật khi dựng phiên live.
     public var currentBitrateMbps: Double = Double(CameraManager.defaultBitrateMbps)
-    /// Trạng thái nhiệt độ phần cứng (nominal / fair / serious / critical) gửi kèm telemetry lên Web
-    public var currentThermalState: String = CameraManager.thermalCode(for: ProcessInfo.processInfo.thermalState)
 
     public func sendTelemetry(pingMs: Int) {
         let uid = NetworkManager.shared.currentUserId ?? ""
@@ -1294,7 +1277,6 @@ public class RoiSyncManager: ObservableObject {
                 "fps": fpsInt,
                 "bitrate": bitrateStr,
                 "ping": pingMs,
-                "thermalState": currentThermalState,
                 "isStreaming": isStreaming,
                 "timestamp": Int(Date().timeIntervalSince1970 * 1000)
             ]

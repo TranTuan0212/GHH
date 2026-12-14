@@ -1,3 +1,25 @@
+## [2026-12-14] Gỡ Ping Nhiệt Kế, Giữ Zoom Camera Trực Tiếp (1x–4x Nét Gốc), Giữ Số/KQ Khi Bấm Xong Phiên & Dừng Mic Khi Hiện Kết Quả (Server 1)
+- **Yêu cầu & Nguyên nhân gốc**:
+  1. Gỡ bỏ theo dõi/chip nhiệt kế `thermalState` ở bản `37e8696` theo yêu cầu người dùng; giữ nguyên điều khiển thu phóng trực tiếp camera iPhone từ Web (`1x–4x`, gán trực tiếp bỏ `ramp()`, debounce `200ms`, không re-render khi màn hình đen) để không vỡ nét trên luồng Live 480p.
+  2. Bấm **"Xong Phiên"** trên Web trước đó bắn thêm `live_remote_card CLEAR` (`App.tsx`) và `finish_round` trên server (`server/src/index.ts`) tự xóa `roomLiveCards` + `roomRoundResults` (`cards_cleared`, `round_result_cleared`), đồng thời `onCardRecognized` tự xóa kết quả sau `2.5s`.
+  3. Chế độ 2 máy (`Chỉ Làm Mic`) chưa nhận được lệnh dừng mic từ Server1 khi bảng kết quả Top 3 vừa hiện lên.
+- **Thay đổi (`E:\iosapp`, nhánh `server1-local`)**:
+  1. `ios/SloMoLive/CameraManager.swift` & `ContentView.swift`: Gỡ sạch `thermalState`, `handleThermalStateDidChange`, `syncThermalStateToUI`, chip nhiệt kế `thermometer.medium`, trường `"thermalState"` trong telemetry; giữ nguyên `setRemoteZoom` gán trực tiếp tối đa `4.0x` (không `ramp()`) và toàn bộ tối ưu tản nhiệt (`.inputMaskVideo`, `layer.session = nil`, `stopCameraSession()`, ping `15s`, GPS `120s`).
+  2. `web/src/App.tsx` & `server/src/index.ts`: Bấm **Xong Phiên** chỉ reset bộ đệm Replay HLS/RAM & nhảy về Live (bỏ `live_remote_card CLEAR`, giữ nguyên `roomLiveCards` & `roomRoundResults`); bỏ tự xóa kết quả sau `2.5s`; mở rộng `POST /api/voice/round-result/clear` hỗ trợ `clearCards: true` khi điện thoại bấm Làm mới.
+  3. `server/src/services/voiceRelayService.ts` & `server/src/index.ts`: Thêm `notifyRoundResultStopMic(roomId)` gửi gói `round_result_stop_mic` tới mọi máy đang stream `/ws/voice` trong phòng ngay khi `applyRoundResultUpdate` phát kết quả Top 3.
+- **Kiểm chứng**:
+  - `server` (`npm run build` / `tsc`): **PASS 0 lỗi**; `web` (`tsc && vite build`): **PASS 0 lỗi**.
+  - Swift 5 Lexer + Audit (`audit_all_updates.py`) trên `CameraManager.swift`, `ContentView.swift`, `LocationManager.swift`: **PASS 100%** (0 BOM, 0 sót `thermalState`, giữ `setRemoteZoom` trực tiếp & các tối ưu tản nhiệt). *(Chưa build Xcode/Codemagic trên Windows.)*
+
+## [2026-12-14] Bật Lại Đăng Nhập App Nhập (`APP_INPUT` + Tự Sinh Voice Key), Bảng Giọng Nói 5 Lá/Hàng (`LiveFloatingKeypad`) & Quản Lý Key trên Server 2 (`9d01d75`)
+- **Yêu cầu**: Đồng bộ App Nhập Server 2 lên Web Live Server 2 (`161.248.146.201:4000`) dạng bảng **5 lá/hàng không tụ** giống Web Server 1 cũ và kích hoạt mở khóa bằng Key giống y Server 1.
+- **Thay đổi (`e:\iosapp` nhánh `server2-streamslo` commit `9d01d75` → `trantuan2/server2:main` & `origin/server2-streamslo`)**:
+  1. `server/src/routes/auth.ts`: Gỡ lệnh chặn `appType === 'APP_INPUT'`, khôi phục hạn mức `1 Live + 2 Nhập` và tự sinh Voice License Key theo máy & tài khoản khi App Nhập đăng nhập (chờ khách nhập Key kích hoạt trong app).
+  2. `server/src/index.ts`: Miễn giới hạn `MAX_VIEWERS_PER_ROOM` (2 Web viewers) cho kết nối `mobile` / `APP_INPUT`, và gắn `senderSocketId: socket.id` vào `remote_card_received`.
+  3. `web/src/components/LiveFloatingKeypad.tsx` & `LivePlayer.tsx`: Chặn self-echo theo `senderSocketId` (vẫn giữ đồng bộ đa tab Web), khôi phục nút mở và hiển thị bảng nổi **`🎙️ Giọng nói`** 5 lá/hàng không tụ (tự mở khi Fullscreen, có nút bật/tắt trên thanh công cụ).
+  4. `web/src/components/AdminDashboard.tsx`: Khôi phục thẻ tổng quan **Máy Nhập**, cột `NHẬP (x/2)` kèm trạng thái `VOICE: ĐÃ MỞ / CHỜ NHẬP KEY` + nút `Chép Key` / `Reset Nhập`, và bảng **Quản Lý Key Bản Quyền Giọng Nói** (tạo thủ công, sao chép, dọn dẹp, xóa).
+- **Kiểm chứng**: `server` (`npm run build` / `tsc`) **0 lỗi**, `web` (`tsc && vite build`) **0 lỗi** (`dist/assets/index-gEmi_g9t.js`), build sẵn cả `server/dist` & `web/dist`.
+
 ## [2026-12-14] Nâng Cấp Khung Nổi `TOP 3` Web: Lá Bài Nền Trắng Chữ Đỏ To + Kéo Thả Vị Trí + Kéo Kích Thước (`LiveTop3Overlay.tsx`)
 - **Yêu cầu**: Đổi lá bài trong khung `TOP 3` sang nền trắng chữ đỏ to rõ hơn, cho kéo kích thước dài/ngắn (rộng/cao) và kéo thả vị trí tự do.
 - **Thay đổi ([LiveTop3Overlay.tsx](file:///e:/iosapp/web/src/components/LiveTop3Overlay.tsx))**:
