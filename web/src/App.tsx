@@ -914,7 +914,8 @@ export const App: React.FC = () => {
       : `${window.location.protocol}//${host}:4000`;
     const socketUrl = (import.meta as any).env?.VITE_API_URL || defaultUrl;
     const newSocket = io(socketUrl, {
-      auth: { token }
+      auth: { token },
+      transports: ['websocket', 'polling']
     });
     setSocket(newSocket);
 

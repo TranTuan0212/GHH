@@ -2808,18 +2808,25 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
       hls.loadSource(playlistUrl);
       hls.attachMedia(video);
 
+      let lastBitrateUiAt = 0;
+      let lastLiveEdgeUiAt = 0;
+      let lastBufUiAt = 0;
+
       hls.on(Hls.Events.MEDIA_ATTACHED, () => console.log('[LivePlayer][hls.js] MEDIA_ATTACHED — video element đã gắn vào hls.js'));
       hls.on(Hls.Events.MANIFEST_LOADING, () => console.log('[LivePlayer][hls.js] MANIFEST_LOADING — đang tải playlist...'));
       hls.on(Hls.Events.MANIFEST_LOADED, (_e, data) => console.log('[LivePlayer][hls.js] MANIFEST_LOADED — playlist tải xong, số level:', data.levels?.length));
       hls.on(Hls.Events.LEVEL_LOADED, (_e, data) => {
         const fragments = data.details?.fragments || [];
-        console.log('[LivePlayer][hls.js] LEVEL_LOADED — số segment trong playlist:', fragments.length, '| live:', data.details?.live);
-        if ((data as any)?.stats) {
+        const nowMs = Date.now();
+        if ((data as any)?.stats && nowMs - lastBitrateUiAt >= 2000) {
           const st = (data as any).stats;
           const dur = (st.loaded - st.loading) / 1000;
           if (dur > 0 && st.total > 0) {
             const mbps = (st.total * 8) / dur / (1024 * 1024);
-            if (mbps > 0 && mbps < 500) setWebBitrate(mbps);
+            if (mbps > 0 && mbps < 500) {
+              lastBitrateUiAt = nowMs;
+              setWebBitrate(mbps);
+            }
           }
         }
         // MSE video.seekable is empty on some Chromium/HLS combinations. The HLS playlist
@@ -2831,8 +2838,13 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
           const end = last.start + last.duration;
           hlsLiveEdgeRef.current = end;
           if (isLiveRef.current) {
-            setHlsWindowStart(start);
-            setHlsLiveEdge(end);
+            // Luôn cập nhật hlsLiveEdgeRef tức thì để tua Slow không lệch 1ms,
+            // nhưng chỉ re-render UI LivePlayer tối đa mỗi 1.5s khi đang xem WebRTC Live để không nghẽn main thread!
+            if (!hasLiveFrameRef.current || nowMs - lastLiveEdgeUiAt >= 1500) {
+              lastLiveEdgeUiAt = nowMs;
+              setHlsWindowStart(start);
+              setHlsLiveEdge(end);
+            }
 
             // Khi đang xem WebRTC Live bình thường (và không có mốc hẹn đang chờ kích hoạt):
             // giữ video HLS ngầm ở trạng thái pause NHƯNG luôn tịnh tiến con trỏ currentTime bám theo (end - 1.5s)
@@ -2851,7 +2863,6 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
           }
         }
       });
-      hls.on(Hls.Events.FRAG_LOADING, (_e, data) => console.log('[LivePlayer][hls.js] FRAG_LOADING:', data.frag?.url));
       hls.on(Hls.Events.FRAG_LOADED, (_e, data) => {
         if (typeof data.frag?.sn === 'number') {
           lastLoadedFragSnRef.current = data.frag.sn;
@@ -2859,10 +2870,14 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
         if (data.frag?.url) {
           prefetchedSegmentsRef.current.add(data.frag.url);
         }
-        console.log('[LivePlayer][hls.js] FRAG_LOADED OK:', data.frag?.url);
       });
       hls.on(Hls.Events.BUFFER_APPENDED, () => {
-        // Cập nhật ngay dải buffer khi có segment mới nạp vào RAM
+        // Khi đang xem WebRTC Live, giới hạn re-render dải buffer mỗi 1.5s để giữ main thread siêu nhẹ cho Ting & số realtime
+        const nowMs = Date.now();
+        if (isLiveRef.current && hasLiveFrameRef.current && nowMs - lastBufUiAt < 1500) {
+          return;
+        }
+        lastBufUiAt = nowMs;
         updateBufferRangesRef.current();
       });
 

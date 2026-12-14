@@ -23,8 +23,8 @@ MODELS_DIR = Path(os.environ.get("VOICE_MODELS_DIR", str(BASE_DIR / "models")))
 DATA_DIR = Path(os.environ.get("VOICE_DATA_DIR", str(BASE_DIR / "data")))
 HOST = os.environ.get("VOICE_WORKER_HOST", "0.0.0.0")
 PORT = int(os.environ.get("VOICE_WORKER_PORT", "4010"))
-ASR_THREADS = int(os.environ.get("VOICE_ASR_THREADS", "2"))
-MAX_WORKERS = int(os.environ.get("VOICE_MAX_WORKERS", str(min(6, max(2, os.cpu_count() or 4)))))
+ASR_THREADS = int(os.environ.get("VOICE_ASR_THREADS", "3"))
+MAX_WORKERS = int(os.environ.get("VOICE_MAX_WORKERS", str(min(8, max(3, os.cpu_count() or 4)))))
 
 print(f"[VoiceWorker] Loading models from {MODELS_DIR} (asr_threads={ASR_THREADS}, pool={MAX_WORKERS})...", flush=True)
 models = SharedVoiceModels(models_dir=MODELS_DIR, data_dir=DATA_DIR, asr_threads=ASR_THREADS)
@@ -78,7 +78,10 @@ async def handle_delete_aliases(request: web.Request) -> web.Response:
 async def handle_ws(request: web.Request) -> web.WebSocketResponse:
     global active_sessions
     ws = web.WebSocketResponse(max_msg_size=4 * 1024 * 1024, heartbeat=20.0)
-    await ws.prepare(request)
+    try:
+        await ws.prepare(request)
+    except (ConnectionResetError, OSError):
+        return ws
 
     room_id = request.query.get("roomId", "default")
     sample_rate = int(request.query.get("sampleRate", "16000"))
@@ -149,7 +152,17 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
                 even_len = (len(payload) // 2) * 2
                 if even_len >= 2:
                     batch = bytes(payload[:even_len])
+                    t_b0 = time.perf_counter()
                     evs = await loop.run_in_executor(executor, processor.process_pcm16_bytes, batch)
+                    proc_ms = (time.perf_counter() - t_b0) * 1000.0
+                    queued_ms = (total_queued_pcm / float(max(1, processor.sample_rate * 2))) * 1000.0
+                    if proc_ms >= 220.0 or queued_ms >= 350.0:
+                        batch_ms = (even_len / float(max(1, processor.sample_rate * 2))) * 1000.0
+                        print(
+                            f"[VoiceWorker] ⚠️ Slow batch room={room_id} batch={batch_ms:.0f}ms "
+                            f"proc={proc_ms:.0f}ms queued={queued_ms:.0f}ms",
+                            flush=True,
+                        )
                     for ev in evs:
                         if not ws.closed:
                             await ws.send_json(ev)
@@ -228,6 +241,7 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
             await asyncio.wait_for(consumer_task, timeout=2.0)
         except Exception:
             consumer_task.cancel()
+        processor.close()
         active_sessions = max(0, active_sessions - 1)
         print(f"[VoiceWorker] Session CLOSED room={room_id} (active={active_sessions})", flush=True)
 
