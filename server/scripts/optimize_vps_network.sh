@@ -52,9 +52,11 @@ mkdir -p "$MEDIA_DIR"
 
 if mountpoint -q "$MEDIA_DIR"; then
   echo "  -> $MEDIA_DIR da duoc mount san ($(df -hT "$MEDIA_DIR" | awk 'NR==2{print $2, $3}'))"
+elif mountpoint -q "$MEDIA_DIR/replay"; then
+  echo "  -> $MEDIA_DIR/replay da duoc mount san ($(df -hT "$MEDIA_DIR/replay" | awk 'NR==2{print $2, $3}'))"
 else
-  # Don file .ts/.m3u8 tam cu tren o dia truoc khi mount tmpfs (khong dong toi DB hay code)
-  rm -rf "$MEDIA_DIR/replay" "$MEDIA_DIR/live"
+  # Don file .ts/.m3u8 tam cu (khong dung neu FFmpeg dang ghi; mount tmpfs van an toan)
+  rm -rf "$MEDIA_DIR/replay" "$MEDIA_DIR/live" 2>/dev/null || true
   mount -t tmpfs -o "size=$TMPFS_SIZE,mode=0755,noatime" tmpfs "$MEDIA_DIR"
   echo "  -> Da mount tmpfs $TMPFS_SIZE thanh cong."
 fi
