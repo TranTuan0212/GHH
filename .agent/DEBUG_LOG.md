@@ -1,3 +1,13 @@
+## [2026-12-14] Ép Độ Trễ Server Dưới `200ms` (`191.9ms` Discord / `164.3ms` AppleHW): Cửa Sổ Giải Mã Gọn `early_tight_isolated` & Chốt Sớm `2 Chunk (64ms)` Phòng Thường
+- **Yêu cầu**: Đọc vừa dứt chữ là hiện số & Ting liền luôn trên Server AI (giữ nguyên sức mạnh `DPDFNet2 + Zipformer-vi 6000h`, không cần build lại app iOS).
+- **Thay đổi ([voice_engine.py](file:///e:/iosapp/voice-worker/voice_engine.py))**:
+  1. **`early_tight_isolated`**: Khi pha chốt sớm `early_quiet_tail` chạy trên lá bài cách lá trước `>= 0.35s` (đọc rời lúc xem Live), cắt gọn cửa sổ giải mã chỉ còn ~`0.6s` quanh đúng từ mới thay vì kéo ngược `1.35s` lịch sử cũ → giảm gần **50% thời gian `Zipformer`** (`avg_asr: 97.2ms → 33.1ms` trên `1.2s-spaced`, và rơi về `is_final_pause` đầy đủ `1.35s` nếu từ chưa rõ).
+  2. **Mở rộng `has_active_flow` (`2.5s → 6.0s`) & chốt sớm `2 chunk (64ms)` cho phòng thường (`bg_raw < 0.008`)**: Giữ `3 chunk` khi nền quạt nặng (`bg_raw >= 0.008`, bảo toàn `30/30` trên `rec_49 + FAN 8dB`) và giữ `4 chunk` cho `apple_hw`; hạ ngưỡng cắt đuôi `est_end` cho `idx == 0` xuống `> 0.16s` / `>= 2` khung êm (`2.0s-spaced` giảm sâu từ `366.1ms → 250.9ms`).
+- **Kiểm chứng**:
+  - **`11/11` bài đo chính xác: `100% EXACT`**, **`0` multi-batch** trên cả 11 bài, **`6/6` bài FP = `0 FP`**.
+  - **Tổng độ trễ server (dứt chữ → phát số + Ting)**: `1.2s-spaced` **`384.7ms → 191.9ms` (`-192.8ms`, Discord, `16/16 stream`)** & **`378.3ms → 164.3ms` (`-214.0ms`, AppleHW)**; `2.0s-spaced` **`366.1ms → 250.9ms` (`-115.2ms`, Discord)** & **`366.5ms → 253.6ms` (`-112.9ms`, AppleHW)**; `rec_49 rapid` nhanh hơn **`-148.7ms` (Discord)** & **`-212.7ms` (AppleHW)**; `rec_48 1.0x Discord` CPU **`8194ms → 4494ms`** (`RTF=0.35`).
+  - `test_e2e_voice_and_top3.py` (Live WebSocket): **PASS 100%**.
+
 ## [2026-12-14] Xử Lý Triệt Để Lỗi "Số Lên Chậm & Ting Lâu Khi Đang Live Ở Cùng Account" (`voice-worker` 100% CPU + Dồn Hàng Đợi PCM + Web Re-Render)
 - **Triệu chứng & Nguyên nhân gốc đã chứng minh trực tiếp trên VPS (`top`, `ps -ef`, `pm2 logs`)**:
   1. Trên VPS 8 vCPU (`70.0%` CPU tổng vẫn rảnh!), tiến trình `voice-worker` (`server.py`) bị **ghim cứng `100.0%` trên 1 nhân CPU** chỉ với `active=1` phiên Mic khi `ffmpeg` Live 480p60 (`93.8% CPU`) + `mediamtx` (`31.2%`) đang chạy song song.

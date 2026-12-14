@@ -1300,9 +1300,13 @@ class VoiceSessionProcessor:
                     uncommitted = self._total_16k_samples - max(self._committed_until_sample, self._speech_trigger_sample - 1920)
                     has_active_flow = (
                         self._breath_emitted_cards >= 1
-                        or (self._last_emitted_end_sample > 0 and (self._total_16k_samples - self._last_emitted_end_sample) <= int(SAMPLE_RATE_16K * 2.5))
+                        or (self._last_emitted_end_sample > 0 and (self._total_16k_samples - self._last_emitted_end_sample) <= int(SAMPLE_RATE_16K * 6.0))
                     )
-                    early_quiet_target = (3 if has_active_flow else 4) if self.denoiser is not None else 4
+                    is_heavy_fan_bg = self._bg_initialized and self._bg_raw_rms >= 0.008
+                    if self.denoiser is not None:
+                        early_quiet_target = 3 if is_heavy_fan_bg else (2 if has_active_flow else 3)
+                    else:
+                        early_quiet_target = 4
                     if (
                         not self._early_quiet_fired_for_burst
                         and self._energy_quiet_chunks >= early_quiet_target
@@ -1340,9 +1344,13 @@ class VoiceSessionProcessor:
                     uncommitted = self._total_16k_samples - max(self._committed_until_sample, self._speech_trigger_sample - 1920)
                     has_active_flow = (
                         self._breath_emitted_cards >= 1
-                        or (self._last_emitted_end_sample > 0 and (self._total_16k_samples - self._last_emitted_end_sample) <= int(SAMPLE_RATE_16K * 2.5))
+                        or (self._last_emitted_end_sample > 0 and (self._total_16k_samples - self._last_emitted_end_sample) <= int(SAMPLE_RATE_16K * 6.0))
                     )
-                    early_quiet_target = (3 if has_active_flow else 4) if self.denoiser is not None else 4
+                    is_heavy_fan_bg = self._bg_initialized and self._bg_raw_rms >= 0.008
+                    if self.denoiser is not None:
+                        early_quiet_target = 3 if is_heavy_fan_bg else (2 if has_active_flow else 3)
+                    else:
+                        early_quiet_target = 4
                     if self._energy_quiet_chunks >= early_quiet_target and uncommitted >= int(SAMPLE_RATE_16K * 0.18):
                         self._early_quiet_fired_for_burst = True
                         self._chunks_since_last_decode = 0
@@ -1671,7 +1679,7 @@ class VoiceSessionProcessor:
                     est_end = max(est_start, min(win_end, self._last_speech_sample))
                 # Anchor est_start to true speech energy onset when VAD opened early on leading room air
                 # (prevents Cut A mid=0.74s vs Cut B mid=1.36s splitting one "một" into duplicate A A!).
-                if est_end - est_start > int(SAMPLE_RATE_16K * 0.28):
+                if est_end - est_start > int(SAMPLE_RATE_16K * (0.16 if early_quiet_tail else 0.28)):
                     e0_seg = self._slice_abs(clean_ring_eff, est_start, est_end)
                     nf0 = len(e0_seg) // HOP_SIZE
                     if nf0 >= 6:
@@ -1681,10 +1689,10 @@ class VoiceSessionProcessor:
                         act0 = np.where(f0_rms >= th0)[0]
                         if len(act0) > 0:
                             raw_e0_start = est_start
-                            if int(act0[0]) > 10:
+                            if est_end - est_start > int(SAMPLE_RATE_16K * 0.28) and int(act0[0]) > 10:
                                 est_start = min(est_end - 1280, raw_e0_start + max(0, int(act0[0]) - 8) * HOP_SIZE)
-                            if early_quiet_tail and len(dec.words) == 1 and (nf0 - 1 - int(act0[-1])) >= 4:
-                                # Trim Silero's 100ms silence-hold tail from est_end so isolated 2s-spaced words
+                            if early_quiet_tail and len(dec.words) == 1 and (nf0 - 1 - int(act0[-1])) >= 2:
+                                # Trim Silero's 100ms silence-hold tail from est_end so isolated spaced words
                                 # reflect true acoustic word end during early_quiet_tail fast-commit!
                                 est_end = max(est_start + 1280, min(est_end, raw_e0_start + int(act0[-1]) * HOP_SIZE))
                 if first_uncomm_abs_start is None:
@@ -2138,7 +2146,15 @@ class VoiceSessionProcessor:
             and self._last_emitted_end_sample > 0
             and (self._speech_start_sample - self._last_emitted_end_sample) <= int(SAMPLE_RATE_16K * 1.5)
         )
-        if has_recent_context:
+        # On speculative `early_quiet_tail`, when >= 0.35s silence separates this new card from the prior card,
+        # decode ONLY the tight ~0.6s window around the new word (cuts Zipformer latency & CPU in half!).
+        # Uncertain speech safely falls back to `is_final_pause` with full 1.35s rolling context.
+        early_tight_isolated = (
+            early_quiet_tail
+            and has_recent_context
+            and (self._speech_start_sample - self._last_emitted_end_sample) >= int(SAMPLE_RATE_16K * 0.35)
+        )
+        if has_recent_context and not early_tight_isolated:
             frontier = max(self._committed_until_sample, self._speech_start_sample)
             # Keep ~1.35s rolling context behind frontier (covers slow 0.65x speech while NEVER
             # pinning to `_speech_start_sample` 3.6s ago which poisons Zipformer LM on R04/H04!)
@@ -2338,7 +2354,7 @@ class VoiceSessionProcessor:
             win_end=win_end,
             is_final_pause=is_final_pause,
             force_isolated=force_isolated,
-            allow_context_lookback=has_recent_context,
+            allow_context_lookback=(has_recent_context and not early_tight_isolated),
             sens=sens,
             bg_raw=bg_raw,
             has_owner_vp=has_owner_vp,
@@ -2940,9 +2956,10 @@ class VoiceSessionProcessor:
         prior_emitted_info = self._last_emitted_word_info
         rescued_or_emitted_mids: List[int] = [c["abs_mid"] for c in merged_cands]
 
-        tail_clean_slice = self._slice_abs(eff_clean_ring, max(win_start_a, win_end - 1024), win_end)
+        tail_check_samples = 640 if early_quiet_tail else 1024
+        tail_clean_slice = self._slice_abs(eff_clean_ring, max(win_start_a, win_end - tail_check_samples), win_end)
         tail_is_quiet = (
-            len(tail_clean_slice) >= 512
+            len(tail_clean_slice) >= 480
             and self._peak_rms(tail_clean_slice) < max(eff_min_pk * 0.85, eff_bg_clean_val * 2.5)
         )
         all_clean_cards_win = (
@@ -2972,7 +2989,7 @@ class VoiceSessionProcessor:
                         for p_card, p_mid in prev_pending
                     )
                     word_finished_quiet = (
-                        (win_end - acoustic_end) >= int(SAMPLE_RATE_16K * (0.048 if early_quiet_tail else 0.096))
+                        (win_end - acoustic_end) >= int(SAMPLE_RATE_16K * (0.032 if early_quiet_tail else 0.096))
                         and tail_is_quiet
                     )
                     is_crisp_card = (
