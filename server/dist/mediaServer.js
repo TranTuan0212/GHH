@@ -32,7 +32,7 @@ const db_1 = require("./db");
  * 4. Replay DVR Master: Node.js chỉ chạy duy nhất 1 tiến trình FFmpeg cực nhẹ copy luồng RTSP sang HLS
  *    (-c:v copy, không nén lại CPU) xuất segment 0.5s để tua chậm 120fps.
  */
-const MEDIA_ROOT = path_1.default.join(__dirname, '../media');
+const MEDIA_ROOT = process.env.MEDIA_ROOT ? path_1.default.resolve(process.env.MEDIA_ROOT) : path_1.default.join(__dirname, '../media');
 const DVR_WINDOW_SECONDS = parseInt(process.env.DVR_WINDOW_SECONDS || '', 10) || 6 * 60 * 60;
 const SESSION_TIMEOUT_SECONDS = parseInt(process.env.SESSION_TIMEOUT_SECONDS || '', 10) || 30 * 60;
 const CRON_MAX_AGE_SECONDS = parseInt(process.env.CRON_MAX_AGE_SECONDS || '', 10) || 24 * 60 * 60;

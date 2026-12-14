@@ -44,6 +44,8 @@ const roomLiveCards = new Map();
 const roomLiveCardsUpdatedAt = new Map();
 const roomRoundResults = new Map();
 const roomVoiceMicStatus = new Map();
+// Chống tab Web cũ chưa F5 gửi nhầm CLEAR ngay sau khi bấm Xong Phiên
+const roomLastFinishRoundAt = new Map();
 const roomAppInputSockets = new Map();
 function broadcastAppInputStatus(roomId) {
     const count = roomAppInputSockets.get(roomId)?.size || 0;
@@ -385,40 +387,31 @@ app.get('/api/server-info', (req, res) => {
  * - express.static hỗ trợ HTTP Range requests chuẩn (cực kỳ quan trọng để tua/seek video mượt).
  * - Cấu hình CORS mở và no-cache cho .m3u8 để cập nhật playlist mới nhất.
  */
-const MEDIA_ROOT = path_1.default.join(__dirname, '../media');
-app.use('/replay', express_1.default.static(path_1.default.join(MEDIA_ROOT, 'replay'), {
-    setHeaders: (res, filePath) => {
-        res.setHeader('Access-Control-Allow-Origin', '*');
-        res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
-        res.setHeader('Access-Control-Allow-Headers', '*');
-        if (filePath.endsWith('.m3u8')) {
-            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-            res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
-        }
-        else if (filePath.endsWith('.ts')) {
-            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-            res.setHeader('Pragma', 'no-cache');
-            res.setHeader('Expires', '0');
-            res.setHeader('Content-Type', 'video/MP2T');
-        }
+const MEDIA_ROOT = process.env.MEDIA_ROOT ? path_1.default.resolve(process.env.MEDIA_ROOT) : path_1.default.join(__dirname, '../media');
+const setHlsStaticHeaders = (res, filePath) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', '*');
+    if (filePath.endsWith('.m3u8')) {
+        // Playlist phải luôn mới nhất để bắt kịp mép Live 0.5s
+        res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+        res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
     }
+    else if (filePath.endsWith('.ts')) {
+        // Mỗi file .ts có tên kèm sessionTag_00001.ts bất biến sau khi ghi xong -> cache immutable giúp tua đi tua lại 0ms không tải lại qua mạng
+        res.setHeader('Cache-Control', 'public, max-age=3600, immutable');
+        res.setHeader('Content-Type', 'video/MP2T');
+    }
+};
+app.use('/replay', express_1.default.static(path_1.default.join(MEDIA_ROOT, 'replay'), {
+    etag: true,
+    lastModified: true,
+    setHeaders: setHlsStaticHeaders
 }));
 app.use('/live', express_1.default.static(path_1.default.join(MEDIA_ROOT, 'replay'), {
-    setHeaders: (res, filePath) => {
-        res.setHeader('Access-Control-Allow-Origin', '*');
-        res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
-        res.setHeader('Access-Control-Allow-Headers', '*');
-        if (filePath.endsWith('.m3u8')) {
-            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-            res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
-        }
-        else if (filePath.endsWith('.ts')) {
-            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-            res.setHeader('Pragma', 'no-cache');
-            res.setHeader('Expires', '0');
-            res.setHeader('Content-Type', 'video/MP2T');
-        }
-    }
+    etag: true,
+    lastModified: true,
+    setHeaders: setHlsStaticHeaders
 }));
 // WebRTC WHEP Reverse Proxy (tránh lỗi Mixed Content HTTPS -> HTTP port 8888 trên slomoview.stream / VPS 157.66.100.10)
 app.post('/api/whep/:streamKey', express_1.default.text({ type: ['application/sdp', 'text/plain', '*/*'], limit: '2mb' }), async (req, res) => {
@@ -616,12 +609,25 @@ app.use('/ios', express_1.default.static(appDir, {
     }
 }));
 const webDistPath = path_1.default.resolve(__dirname, '../../web/dist');
-app.use(express_1.default.static(webDistPath));
+app.use(express_1.default.static(webDistPath, {
+    setHeaders: (res, filePath) => {
+        if (filePath.endsWith('.html')) {
+            // Luôn tải index.html mới nhất để trình duyệt/Safari không bao giờ chạy nhầm bundle JS cũ sau khi deploy
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+            res.setHeader('Pragma', 'no-cache');
+            res.setHeader('Expires', '0');
+        }
+        else if (filePath.includes(`${path_1.default.sep}assets${path_1.default.sep}`)) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+        }
+    }
+}));
 app.get('*', (req, res, next) => {
     if (req.path.startsWith('/api') || req.path.startsWith('/replay') || req.path.startsWith('/live') || req.path.startsWith('/ios')) {
         return res.status(404).json({ error: 'Not found' });
     }
     const indexPath = path_1.default.join(webDistPath, 'index.html');
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
     res.sendFile(indexPath, (err) => {
         if (err)
             next();
@@ -868,6 +874,11 @@ io.on('connection', (socket) => {
             }
         }
         else if (action === 'CLEAR') {
+            // Chặn các tab Web cũ chưa F5 bắn nhầm CLEAR ngay sau khi bấm Xong Phiên (trong 3 giây)
+            const lastFinishTs = roomLastFinishRoundAt.get(targetRoomId) || 0;
+            if ((data.source || 'WEB') === 'WEB' && Date.now() - lastFinishTs < 3000) {
+                return;
+            }
             roomLiveCards.set(targetRoomId, []);
             roomLiveCardsUpdatedAt.set(targetRoomId, Date.now());
             if (roomRoundResults.has(targetRoomId)) {
@@ -919,6 +930,7 @@ io.on('connection', (socket) => {
         const targetRoomId = (user.role === 'ADMIN' && data?.roomId) ? data.roomId : user.id;
         if (!canControlRoom(targetRoomId))
             return;
+        roomLastFinishRoundAt.set(targetRoomId, Date.now());
         // Xong phiên trên Web chỉ làm mới bộ đệm video Replay (HLS/RAM) & nhảy về Live;
         // GIỮ NGUYÊN dãy số (roomLiveCards) và bảng kết quả Top 3 (roomRoundResults) cho tới khi bấm Làm mới trên điện thoại.
         const liveSession = db_1.db.getActiveStream(targetRoomId);

@@ -1,3 +1,15 @@
+## [2026-12-14] Tối Ưu Đường Truyền Server 1 (Cache `.ts` Immutable, `index.html` No-Store, Chống Tab Cũ Xóa Nhầm & Script VPS TCP BBR + `tmpfs` RAM Disk + Nginx HTTP/2)
+- **Yêu cầu & Nguyên nhân gốc**:
+  1. Trong `server/src/index.ts`, Express trước đó trả `Cache-Control: no-cache, no-store` cho cả các file `.ts` bất biến (`${sessionTag}_%05d.ts`), khiến trình duyệt phải tải lại qua mạng mỗi khi tua đi tua lại cùng 1 đoạn 1080p120; đồng thời `index.html` không đặt `no-store` khiến trình duyệt/Safari giữ bản JS cũ sau deploy (dẫn tới tab cũ bấm `Xong Phiên` vẫn gửi nhầm `live_remote_card CLEAR`).
+  2. Thư mục `media/replay` đang ghi/xóa liên tục file `.ts` `0.5s` xuống SSD; kernel VPS mặc định TCP Cubic tụt mạnh tốc độ khi 4G rớt 1–2% gói; Nginx chưa bật HTTP/2 + `sendfile` trực tiếp cho `/replay/` & `/live/`.
+  3. **Kiểm chứng thực tế về `RTMPS`:** CocoaPods `LFLiveKit` dùng `LFStreamRtmpSocket` không hỗ trợ SSL/TLS (`rtmps://`), nên KHÔNG đổi sang `rtmps://` khi chưa di chuyển sang `HaishinKit`.
+- **Thay đổi (`E:\iosapp`, nhánh `server1-local`)**:
+  1. `server/src/index.ts` & `server/src/mediaServer.ts`: Hỗ trợ biến môi trường `MEDIA_ROOT`; chuyển `.ts` sang `Cache-Control: public, max-age=3600, immutable` (giữ `.m3u8` `no-cache, no-store, must-revalidate`); đặt `index.html` là `no-store` và `/assets/*` là `immutable`; thêm khóa `roomLastFinishRoundAt` chặn mọi gói `CLEAR` từ tab Web cũ gửi trong `3s` ngay sau `finish_round`.
+  2. `server/scripts/optimize_vps_network.sh` (mới, chuẩn LF): Script idempotent có backup/rollback tự động cho VPS Ubuntu — bật **TCP BBR + `fq` + buffer 32MB + `tcp_mtu_probing=1`**, mount **RAM Disk `tmpfs` 3GB** tại `/var/www/liveapp/server/media` (kèm `/etc/fstab`), và cấu hình **Nginx HTTP/2 + `root` + `sendfile` trực tiếp** cho `/replay/` & `/live/`.
+- **Kiểm chứng**:
+  - `server` (`npm run build` / `tsc`): **PASS 0 lỗi**, build sẵn `server/dist/index.js` & `server/dist/mediaServer.js`.
+  - `verify_vps_opt.py`: **PASS 100%** (0 byte `\r` trong `.sh`, kiểm thử dry-run 2 lần liên tiếp bộ vá Nginx HTTP/2 + `root`/`rewrite` đạt chuẩn idempotent, xác nhận `server/dist` đủ header mới).
+
 ## [2026-12-14] Tắt Hẳn GPS & Tối Ưu Tản Nhiệt Tầng Cảm Biến/GPU/CPU Cho App Live Server 1 (`Binned`, `.fullScreen`, `.userInitiated`, Khóa AWB)
 - **Yêu cầu & Nguyên nhân gốc**: Người dùng muốn tắt hoàn toàn GPS và loại bỏ mọi nguồn sinh nhiệt còn sót lại ngay cả khi đã dùng máy khác phát Wi-Fi cho iPhone Live. Qua kiểm tra mã nguồn phát hiện 6 nguồn nhiệt thực tế:
   1. `LocationManager` vẫn khởi tạo `CLLocationManager` và đánh thức chip GNSS mỗi 120s (`Info.plist` vẫn giữ `UIBackgroundModes: location`).

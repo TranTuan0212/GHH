@@ -15,7 +15,7 @@ import { db } from './db';
  *    (-c:v copy, không nén lại CPU) xuất segment 0.5s để tua chậm 120fps.
  */
 
-const MEDIA_ROOT = path.join(__dirname, '../media');
+const MEDIA_ROOT = process.env.MEDIA_ROOT ? path.resolve(process.env.MEDIA_ROOT) : path.join(__dirname, '../media');
 
 const DVR_WINDOW_SECONDS = parseInt(process.env.DVR_WINDOW_SECONDS || '', 10) || 6 * 60 * 60;
 const SESSION_TIMEOUT_SECONDS = parseInt(process.env.SESSION_TIMEOUT_SECONDS || '', 10) || 30 * 60;
