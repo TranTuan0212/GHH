@@ -27,6 +27,7 @@ import {
   installCardTingAutoUnlock,
   playCardTing,
   playRoundCompleteTing,
+  setCardTingKeepAlive,
   unlockCardTingAudio
 } from './utils/cardTingAudio';
 
@@ -80,6 +81,10 @@ export const App: React.FC = () => {
   const lastRoundSoundRef = useRef<{ sig: string; at: number }>({ sig: '', at: 0 });
 
   useEffect(() => installCardTingAutoUnlock(), []);
+
+  useEffect(() => {
+    setCardTingKeepAlive(tingEnabled);
+  }, [tingEnabled]);
 
   const handleToggleTing = useCallback(() => {
     setTingEnabled((prev) => {
@@ -931,11 +936,11 @@ export const App: React.FC = () => {
       if (data?.roomId && currentRoomIdRef.current && data.roomId !== currentRoomIdRef.current) return;
       const action = data?.action || 'ADD';
       if (action === 'ADD' && data?.cardValue) {
-        const val = data.cardValue === '__hidden__' ? '0' : String(data.cardValue);
-        setLiveCards((prev) => [...prev, val].slice(-120));
         if (tingEnabledRef.current) {
           playCardTing();
         }
+        const val = data.cardValue === '__hidden__' ? '0' : String(data.cardValue);
+        setLiveCards((prev) => [...prev, val].slice(-120));
       } else if (action === 'DELETE') {
         setLiveCards((prev) => prev.slice(0, -1));
       } else if (action === 'CLEAR') {

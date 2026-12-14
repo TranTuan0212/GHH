@@ -880,6 +880,8 @@ class VoiceSessionProcessor:
         self._last_speech_sample = 0
         self._quiet_chunks_after_speech = 0
         self._quiet_chunks_total = 0
+        self._energy_quiet_chunks = 0
+        self._early_quiet_fired_for_burst = False
         self._chunks_since_last_decode = 0
         self._committed_until_sample = 0
         self._last_emitted_end_sample = 0
@@ -968,6 +970,8 @@ class VoiceSessionProcessor:
         self._breath_emitted_cards = 0
         self._recent_streak_cards = 0
         self._last_emitted_at_sample = 0
+        self._energy_quiet_chunks = 0
+        self._early_quiet_fired_for_burst = False
 
     def _decimate_48k_to_16k(self, x: np.ndarray, is_raw: bool) -> np.ndarray:
         if len(x) == 0:
@@ -1238,18 +1242,43 @@ class VoiceSessionProcessor:
                     self._speech_trigger_sample = chunk_start
                     self._speech_start_sample = max(self._ring_base_sample, chunk_start - 3840)
                     self._chunks_since_last_decode = 0
+                    self._energy_quiet_chunks = 0
+                    self._early_quiet_fired_for_burst = False
                 self._last_speech_sample = self._total_16k_samples
                 self._quiet_chunks_after_speech = 0
                 self._chunks_since_last_decode += 1
+                if energy_hold or dpdf_chunk_crushed:
+                    self._energy_quiet_chunks = 0
+                    self._early_quiet_fired_for_burst = False
+                else:
+                    self._energy_quiet_chunks += 1
 
-                # PROGRESSIVE DECODE: every 5 chunks (160ms) during continuous rapid speech!
+                # EARLY QUIET-TAIL SPECULATIVE COMMIT:
+                # While Silero VAD still holds its 100ms tail (preserved intact for 0.65x slow speech & FAN 8dB!),
+                # once clean energy has already dropped quiet for 96-128ms, run a lightweight Cut-A check and
+                # emit ultra-clear cards immediately (~120-180ms earlier Ting!). Uncertain speech still waits for is_final_pause.
                 uncommitted = self._total_16k_samples - max(self._committed_until_sample, self._speech_trigger_sample - 1920)
-                if self._chunks_since_last_decode >= 5 and uncommitted >= int(SAMPLE_RATE_16K * 0.36):
+                has_active_flow = (
+                    self._breath_emitted_cards >= 1
+                    or (self._last_emitted_end_sample > 0 and (self._total_16k_samples - self._last_emitted_end_sample) <= int(SAMPLE_RATE_16K * 2.5))
+                )
+                early_quiet_target = (3 if has_active_flow else 4) if self.denoiser is not None else 4
+                if (
+                    not self._early_quiet_fired_for_burst
+                    and self._energy_quiet_chunks >= early_quiet_target
+                    and uncommitted >= int(SAMPLE_RATE_16K * 0.18)
+                ):
+                    self._early_quiet_fired_for_burst = True
+                    self._chunks_since_last_decode = 0
+                    events.extend(self._decode_and_commit(is_final_pause=False, early_quiet_tail=True))
+                # PROGRESSIVE DECODE: every 3 chunks (96ms) during continuous rapid speech!
+                elif self._chunks_since_last_decode >= 3 and uncommitted >= int(SAMPLE_RATE_16K * 0.30):
                     self._chunks_since_last_decode = 0
                     events.extend(self._decode_and_commit(is_final_pause=False))
             elif self._speech_active:
                 self._quiet_chunks_after_speech += 1
                 self._chunks_since_last_decode += 1
+                self._energy_quiet_chunks += 1
 
                 # FAST PAUSE FINALIZE: 2 quiet chunks (~64ms) on denoised Discord stream (smooth tail, ~112ms faster Ting!)
                 # and 4 quiet chunks (~128ms) on unsmoothed apple_hw (preserves 16/16 on 0.65x slow speech & 11/11 0-phantom on 2_ca_48k).
@@ -1259,12 +1288,25 @@ class VoiceSessionProcessor:
                     self._speech_active = False
                     self._quiet_chunks_after_speech = 0
                     self._chunks_since_last_decode = 0
+                    self._energy_quiet_chunks = 0
+                    self._early_quiet_fired_for_burst = False
                     self._pending_stream_words.clear()
                     self._breath_emitted_cards = 0
                     if self.vad is not None:
                         self.vad.reset()
                     if self.guard_vad is not None:
                         self.guard_vad.reset()
+                elif not self._early_quiet_fired_for_burst:
+                    uncommitted = self._total_16k_samples - max(self._committed_until_sample, self._speech_trigger_sample - 1920)
+                    has_active_flow = (
+                        self._breath_emitted_cards >= 1
+                        or (self._last_emitted_end_sample > 0 and (self._total_16k_samples - self._last_emitted_end_sample) <= int(SAMPLE_RATE_16K * 2.5))
+                    )
+                    early_quiet_target = (3 if has_active_flow else 4) if self.denoiser is not None else 4
+                    if self._energy_quiet_chunks >= early_quiet_target and uncommitted >= int(SAMPLE_RATE_16K * 0.18):
+                        self._early_quiet_fired_for_burst = True
+                        self._chunks_since_last_decode = 0
+                        events.extend(self._decode_and_commit(is_final_pause=False, early_quiet_tail=True))
 
         return events
 
@@ -1452,6 +1494,7 @@ class VoiceSessionProcessor:
         has_recent_context_global: bool,
         use_raw_asr: bool = False,
         use_guard_clean: bool = False,
+        early_quiet_tail: bool = False,
     ) -> dict:
         """
         Read-only evaluation of one staggered time window [win_start, win_end] (Cut A or Cut B)
@@ -1473,6 +1516,9 @@ class VoiceSessionProcessor:
             "consume_cands": [],
             "pending_pos": [],
             "first_uncomm_abs_start": None,
+            "uncomm_count": 0,
+            "uncomm_hit_ratio": 0.0,
+            "anchor_idx": None,
         }
         clean_ring_eff, bg_clean_eff = self._get_clean_ring(use_guard_clean)
         asr_ring = self._raw_ring if use_raw_asr else clean_ring_eff
@@ -1504,7 +1550,7 @@ class VoiceSessionProcessor:
             return None
 
         win_dur_sec = len(seg_clean) / float(SAMPLE_RATE_16K)
-        stable_cutoff_sec = win_dur_sec if is_final_pause else max(0.0, win_dur_sec - 0.28)
+        stable_cutoff_sec = win_dur_sec if (is_final_pause or early_quiet_tail) else max(0.0, win_dur_sec - 0.20)
 
         window_has_prior_commit = (
             not force_isolated
@@ -1593,8 +1639,14 @@ class VoiceSessionProcessor:
                         pk0 = float(np.max(f0_rms))
                         th0 = max(bg_clean_eff * 3.0, pk0 * 0.14, 0.012)
                         act0 = np.where(f0_rms >= th0)[0]
-                        if len(act0) > 0 and int(act0[0]) > 10:
-                            est_start = min(est_end - 1280, est_start + max(0, int(act0[0]) - 8) * HOP_SIZE)
+                        if len(act0) > 0:
+                            raw_e0_start = est_start
+                            if int(act0[0]) > 10:
+                                est_start = min(est_end - 1280, raw_e0_start + max(0, int(act0[0]) - 8) * HOP_SIZE)
+                            if early_quiet_tail and len(dec.words) == 1 and (nf0 - 1 - int(act0[-1])) >= 4:
+                                # Trim Silero's 100ms silence-hold tail from est_end so isolated 2s-spaced words
+                                # reflect true acoustic word end during early_quiet_tail fast-commit!
+                                est_end = max(est_start + 1280, min(est_end, raw_e0_start + int(act0[-1]) * HOP_SIZE))
                 if first_uncomm_abs_start is None:
                     first_uncomm_abs_start = est_start
                 # In Cut B (not allow_context_lookback), if win_start was pulled back into the tail
@@ -1683,7 +1735,7 @@ class VoiceSessionProcessor:
                     "elapsed_ms": dec.elapsed_ms,
                     "chatter_reason": f'Câu nói chuyện ("{dec.text}")',
                 }
-        elif not is_final_pause and not has_recent_context_global and len(uncomm_entries) <= 1 and self._quiet_chunks_after_speech == 0:
+        elif not is_final_pause and not early_quiet_tail and not has_recent_context_global and len(uncomm_entries) <= 1 and self._quiet_chunks_after_speech == 0:
             return {
                 **empty_res,
                 "dec_words": dec.words,
@@ -2002,6 +2054,9 @@ class VoiceSessionProcessor:
                 "avg_lp": wsp.avg_log_prob,
                 "has_lp": wsp.has_log_prob,
                 "w_pk": w_pk,
+                "w_room_snr": w_room_snr,
+                "is_ambient_faint": is_ambient_faint,
+                "has_next_word_in_win": (idx + 1 < len(dec.words)),
                 "dec_ms": dec.elapsed_ms,
                 "is_custom_alias": is_custom_alias,
                 "has_distinct_prev_token": has_distinct_prev_in_win or has_distinct_next_same,
@@ -2018,9 +2073,17 @@ class VoiceSessionProcessor:
             "rejected_events": rejected_events,
             "consume_cands": consume_cands,
             "first_uncomm_abs_start": first_uncomm_abs_start,
+            "uncomm_count": len(uncomm_entries),
+            "uncomm_hit_ratio": uncomm_hit_ratio,
+            "anchor_idx": anchor_idx,
         }
 
-    def _decode_and_commit(self, is_final_pause: bool, force_isolated: bool = False) -> List[dict]:
+    def _decode_and_commit(
+        self,
+        is_final_pause: bool,
+        force_isolated: bool = False,
+        early_quiet_tail: bool = False,
+    ) -> List[dict]:
         """
         Full Staggered Dual-Window W-Decoder (A + complementary 50%-shifted B):
         Evaluates two phase-shifted windows over live audio so boundaries clipped in Cut A
@@ -2090,7 +2153,7 @@ class VoiceSessionProcessor:
             and uncomm_room_snr >= 2.2
         )
         uncomm_pk = uncomm_guard_pk if dpdf_crushed else uncomm_clean_pk
-        eff_clean_ring, _ = self._get_clean_ring(dpdf_crushed)
+        eff_clean_ring, eff_bg_clean_val = self._get_clean_ring(dpdf_crushed)
 
         if uncomm_pk < eff_min_pk or uncomm_room_snr < 1.65:
             if is_final_pause:
@@ -2245,20 +2308,53 @@ class VoiceSessionProcessor:
             has_recent_context_global=has_recent_context,
             use_raw_asr=use_raw_primary,
             use_guard_clean=dpdf_crushed,
+            early_quiet_tail=early_quiet_tail,
         )
 
-        # Fast-path for crisp isolated single-card utterances (e.g. Live reading ~2s/card):
-        # When Cut A already decoded 1 crystal-clear card (avg_lp >= -0.45, <= 0.95s window),
-        # skip the redundant 2nd Cut B Zipformer pass to save ~40ms end-to-end Ting latency!
-        skip_redundant_cut_b = (
-            is_final_pause
-            and not has_recent_context
-            and res_a["chatter_reason"] is None
-            and len(res_a["dec_words"]) == 1
+        # Fast-path skip of redundant Cut B when Cut A already produced crystal-clear card(s):
+        # 1) Early speculative quiet-tail pass (always lightweight 1-pass Cut A; uncertain speech falls back to is_final_pause)
+        # 2) Isolated single-card utterances (<= 0.95s window, avg_lp >= -0.45)
+        # 3) Anchored live-context single-card utterances (cards #2..#15 spaced ~1-1.5s apart -> saves ~45-55ms/card!)
+        # 4) Ultra-clean continuous streaming ticks where all candidates are high-confidence cards (0 OOV/chatter)
+        uncomm_span_samples = win_end - max(self._committed_until_sample, self._speech_start_sample)
+        a_single_crisp = (
+            res_a["chatter_reason"] is None
+            and len(res_a["rejected_events"]) == 0
             and len(res_a["valid_cands"]) == 1
-            and (win_end - win_start_a) <= int(SAMPLE_RATE_16K * 0.95)
             and res_a["valid_cands"][0]["word"] not in SOLO_CHATTER_PRONE_WORDS
             and ((not res_a["valid_cands"][0]["has_lp"]) or res_a["valid_cands"][0]["avg_lp"] >= -0.45)
+        )
+        a_stream_all_crisp = (
+            not is_final_pause
+            and res_a["chatter_reason"] is None
+            and len(res_a["rejected_events"]) == 0
+            and len(res_a["valid_cands"]) >= 1
+            and res_a["uncomm_hit_ratio"] >= 0.99
+            and all(
+                c["word"] not in SOLO_CHATTER_PRONE_WORDS
+                and ((not c["has_lp"]) or c["avg_lp"] >= -0.45)
+                for c in res_a["valid_cands"]
+            )
+        )
+        skip_redundant_cut_b = (
+            early_quiet_tail
+            or a_stream_all_crisp
+            or (
+                is_final_pause
+                and a_single_crisp
+                and not has_recent_context
+                and len(res_a["dec_words"]) == 1
+                and (win_end - win_start_a) <= int(SAMPLE_RATE_16K * 0.95)
+            )
+            or (
+                is_final_pause
+                and a_single_crisp
+                and has_recent_context
+                and res_a["anchor_idx"] is not None
+                and res_a["uncomm_count"] == 1
+                and uncomm_span_samples <= int(SAMPLE_RATE_16K * 0.95)
+                and res_a["valid_cands"][0]["w_pk"] >= max(eff_min_pk, 0.025)
+            )
         )
 
         # Compute complementary 50%-shifted Cut B start (never reach deep back into already-committed words,
@@ -2667,6 +2763,7 @@ class VoiceSessionProcessor:
 
         if (
             not force_isolated
+            and not early_quiet_tail
             and not in_chatter_cooldown_now
             and ready_commit_edge is not None
             and (self._breath_emitted_cards >= 1 or has_recent_context or len(merged_cands) >= 1)
@@ -2803,6 +2900,19 @@ class VoiceSessionProcessor:
         prior_emitted_info = self._last_emitted_word_info
         rescued_or_emitted_mids: List[int] = [c["abs_mid"] for c in merged_cands]
 
+        tail_clean_slice = self._slice_abs(eff_clean_ring, max(win_start_a, win_end - 1024), win_end)
+        tail_is_quiet = (
+            len(tail_clean_slice) >= 512
+            and self._peak_rms(tail_clean_slice) < max(eff_min_pk * 0.85, eff_bg_clean_val * 2.5)
+        )
+        all_clean_cards_win = (
+            res_a["chatter_reason"] is None
+            and (res_b is None or res_b["chatter_reason"] is None)
+            and len(res_a["rejected_events"]) == 0
+            and not in_chatter_cooldown_now
+            and res_a["uncomm_hit_ratio"] >= 0.99
+        )
+
         stream_blocked_by_pending = False
         for c in merged_cands:
             card_val = c["card_val"]
@@ -2813,15 +2923,39 @@ class VoiceSessionProcessor:
             if not is_final_pause:
                 if stream_blocked_by_pending:
                     # Preserve strict chronological order: never jump ahead and bury a pending earlier word!
-                    next_pending.append((card_val, abs_mid))
+                    if not early_quiet_tail:
+                        next_pending.append((card_val, abs_mid))
                     continue
                 if not c.get("burst_rescued", False):
-                    matched_prev = any(
+                    matched_prev = (not early_quiet_tail) and any(
                         p_card == card_val and abs(abs_mid - p_mid) <= int(SAMPLE_RATE_16K * 0.24)
                         for p_card, p_mid in prev_pending
                     )
-                    if not matched_prev:
-                        next_pending.append((card_val, abs_mid))
+                    word_finished_quiet = (
+                        (win_end - acoustic_end) >= int(SAMPLE_RATE_16K * (0.048 if early_quiet_tail else 0.096))
+                        and tail_is_quiet
+                    )
+                    is_crisp_card = (
+                        all_clean_cards_win
+                        and c["word"] not in SOLO_CHATTER_PRONE_WORDS
+                        and not c["is_custom_alias"]
+                        and not c.get("is_ambient_faint", False)
+                        and ((not c["has_lp"]) or c["avg_lp"] >= -0.45)
+                        and c["w_pk"] >= max(eff_min_pk * 1.5, 0.025)
+                        and c.get("w_room_snr", 9.9) >= 3.5
+                    )
+                    if early_quiet_tail:
+                        fast_commit_ready = is_crisp_card and word_finished_quiet
+                    else:
+                        proven_done = word_finished_quiet or (
+                            c.get("has_next_word_in_win", False)
+                            and (has_recent_context or self._breath_emitted_cards >= 1 or res_a["uncomm_count"] >= 2)
+                        )
+                        fast_commit_ready = is_crisp_card and proven_done
+
+                    if not matched_prev and not fast_commit_ready:
+                        if not early_quiet_tail:
+                            next_pending.append((card_val, abs_mid))
                         stream_blocked_by_pending = True
                         continue
 
@@ -2873,20 +3007,23 @@ class VoiceSessionProcessor:
             )
 
         # Propagate rejection logs & silent consumes from Cut A ONLY when not rescued by Cut B.
-        # Never let a streaming rejection jump max_committed_abs past an earlier pending valid card!
-        pending_floor = min((p_mid for _, p_mid in next_pending), default=None) if (not is_final_pause and next_pending) else None
-        for rej_mid, rej_adv, rej_ev in res_a["rejected_events"]:
-            if any(abs(rej_mid - rm) <= int(SAMPLE_RATE_16K * 0.26) for rm in rescued_or_emitted_mids):
-                continue
-            if pending_floor is not None and rej_mid >= pending_floor - 320:
-                continue
-            safe_rej_adv = min(rej_adv, pending_floor - 640) if pending_floor is not None else rej_adv
-            max_committed_abs = max(max_committed_abs, safe_rej_adv)
-            events.append(rej_ev)
+        # On speculative `early_quiet_tail` pass, NEVER emit rejections or silently consume audio —
+        # leave uncertain/noisy audio untouched for the normal `is_final_pause` pass!
+        if not early_quiet_tail:
+            # Never let a streaming rejection jump max_committed_abs past an earlier pending valid card!
+            pending_floor = min((p_mid for _, p_mid in next_pending), default=None) if (not is_final_pause and next_pending) else None
+            for rej_mid, rej_adv, rej_ev in res_a["rejected_events"]:
+                if any(abs(rej_mid - rm) <= int(SAMPLE_RATE_16K * 0.26) for rm in rescued_or_emitted_mids):
+                    continue
+                if pending_floor is not None and rej_mid >= pending_floor - 320:
+                    continue
+                safe_rej_adv = min(rej_adv, pending_floor - 640) if pending_floor is not None else rej_adv
+                max_committed_abs = max(max_committed_abs, safe_rej_adv)
+                events.append(rej_ev)
 
-        if not rescued_or_emitted_mids and pending_floor is None:
-            for c_adv in res_a["consume_cands"]:
-                max_committed_abs = max(max_committed_abs, c_adv)
+            if not rescued_or_emitted_mids and pending_floor is None:
+                for c_adv in res_a["consume_cands"]:
+                    max_committed_abs = max(max_committed_abs, c_adv)
 
         if is_final_pause:
             self._pending_stream_words.clear()
@@ -2900,6 +3037,9 @@ class VoiceSessionProcessor:
             if emitted_any or self._last_emitted_end_sample >= self._speech_start_sample:
                 safe_tail = min(win_end - 1280, self._last_speech_sample)
                 max_committed_abs = max(max_committed_abs, safe_tail)
+        elif early_quiet_tail:
+            if emitted_any:
+                self._pending_stream_words.clear()
         else:
             self._pending_stream_words = next_pending
 
