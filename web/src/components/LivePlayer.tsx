@@ -112,6 +112,7 @@ interface LivePlayerProps {
   roundResult?: LiveRoundResultPayload | null;
   voiceMicStatus?: VoiceMicStatusPayload | null;
   tingEnabled?: boolean;
+  tingNeedsUnlock?: boolean;
   onToggleTing?: () => void;
 }
 
@@ -132,6 +133,7 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
   roundResult = null,
   voiceMicStatus = null,
   tingEnabled = true,
+  tingNeedsUnlock = false,
   onToggleTing,
 }) => {
   const liveVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -5124,6 +5126,35 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
 
 
 
+            {onToggleTing && (
+              <button
+                type="button"
+                data-ting-toggle="true"
+                onClick={onToggleTing}
+                className={`px-2 py-1 rounded-lg border text-xs font-bold flex items-center space-x-1 transition-all active:scale-95 flex-shrink-0 ${
+                  tingNeedsUnlock
+                    ? 'bg-amber-500/25 hover:bg-amber-500/35 text-amber-200 border-amber-400 shadow-sm shadow-amber-500/30 animate-pulse'
+                    : tingEnabled
+                      ? 'bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border-emerald-400/50'
+                      : 'bg-slate-800 hover:bg-slate-700 text-slate-400 border-white/10'
+                }`}
+                title={
+                  tingNeedsUnlock
+                    ? 'Chạm 1 lần để bật tiếng Ting trên iPad/Safari'
+                    : tingEnabled
+                      ? 'Đang bật chuông Ting khi hiện số (bấm để tắt)'
+                      : 'Đang tắt tiếng Ting (bấm để bật & nghe thử)'
+                }
+              >
+                {tingEnabled ? (
+                  <Volume2 className={`w-3.5 h-3.5 ${tingNeedsUnlock ? 'text-amber-300' : 'text-emerald-400'}`} />
+                ) : (
+                  <VolumeX className="w-3.5 h-3.5 text-slate-400" />
+                )}
+                <span>{tingNeedsUnlock ? 'Bật Ting' : tingEnabled ? 'Ting' : 'Tắt ting'}</span>
+              </button>
+            )}
+
             {onFinishRound && (
               <button
                 type="button"
@@ -5785,6 +5816,18 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
       {/* CỤM NÚT NỔI: HẸN SLOW TỰ ĐỘNG TẠI FULLSCREEN */}
       {isFullscreen && (
         <div className="absolute top-4 right-4 z-[999990] flex items-center gap-2">
+          {onToggleTing && tingNeedsUnlock && (
+            <button
+              type="button"
+              data-ting-toggle="true"
+              onClick={onToggleTing}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl font-bold text-xs shadow-2xl backdrop-blur-md border bg-amber-500/95 hover:bg-amber-400 text-slate-950 border-amber-200 animate-pulse active:scale-95 cursor-pointer"
+              title="Chạm 1 lần để mở khóa âm thanh Ting trên iPad/Safari"
+            >
+              <Volume2 className="w-3.5 h-3.5" />
+              <span>Chạm bật Ting</span>
+            </button>
+          )}
           {isLive ? (
             <>
               {scheduledSlow && !scheduledSlow.triggered ? (
@@ -5893,6 +5936,7 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
             roundResult={roundResult || null}
             voiceMicStatus={voiceMicStatus || null}
             tingEnabled={tingEnabled}
+            tingNeedsUnlock={tingNeedsUnlock}
             onToggleTing={onToggleTing}
             container={playerContainerRef.current}
           />

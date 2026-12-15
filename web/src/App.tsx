@@ -25,10 +25,13 @@ import { AdminDashboard } from './components/AdminDashboard';
 import { AlertTriangle, Columns, Square } from 'lucide-react';
 import {
   installCardTingAutoUnlock,
+  isCardTingAudioUnlocked,
   playCardTing,
   playRoundCompleteTing,
   setCardTingKeepAlive,
-  unlockCardTingAudio
+  subscribeCardTingUnlockState,
+  unlockCardTingAudio,
+  wasCardTingJustUnlocked
 } from './utils/cardTingAudio';
 
 const RANK_VN_MAP: Record<string, string> = {
@@ -78,15 +81,27 @@ export const App: React.FC = () => {
   });
   const tingEnabledRef = useRef<boolean>(tingEnabled);
   tingEnabledRef.current = tingEnabled;
+  const [tingAudioUnlocked, setTingAudioUnlocked] = useState<boolean>(() => isCardTingAudioUnlocked());
+  const tingNeedsUnlock = tingEnabled && !tingAudioUnlocked;
   const lastRoundSoundRef = useRef<{ sig: string; at: number }>({ sig: '', at: 0 });
 
   useEffect(() => installCardTingAutoUnlock(), []);
+
+  useEffect(() => subscribeCardTingUnlockState(setTingAudioUnlocked), []);
 
   useEffect(() => {
     setCardTingKeepAlive(tingEnabled);
   }, [tingEnabled]);
 
   const handleToggleTing = useCallback(() => {
+    // Nếu Ting đang bật nhưng trình duyệt (đặc biệt iPad Safari) chưa mở khóa âm thanh,
+    // chạm nút sẽ mở khóa + phát thử 1 tiếng Ting ngay chứ KHÔNG tắt nhầm sang "Tắt ting".
+    if (tingEnabledRef.current && (!isCardTingAudioUnlocked() || wasCardTingJustUnlocked(450))) {
+      unlockCardTingAudio({ skipFirstSingleBless: true });
+      playCardTing(true);
+      setTingAudioUnlocked(isCardTingAudioUnlocked());
+      return;
+    }
     setTingEnabled((prev) => {
       const next = !prev;
       tingEnabledRef.current = next;
@@ -94,8 +109,9 @@ export const App: React.FC = () => {
         localStorage.setItem('server1_web_ting_enabled', String(next));
       } catch {}
       if (next) {
-        unlockCardTingAudio();
-        playCardTing();
+        unlockCardTingAudio({ skipFirstSingleBless: true });
+        playCardTing(true);
+        setTingAudioUnlocked(isCardTingAudioUnlocked());
       }
       return next;
     });
@@ -1356,6 +1372,7 @@ export const App: React.FC = () => {
                   roundResult={roundResult}
                   voiceMicStatus={voiceMicStatus}
                   tingEnabled={tingEnabled}
+                  tingNeedsUnlock={tingNeedsUnlock}
                   onToggleTing={handleToggleTing}
                 />
                 {!isVideoFullscreen && (
@@ -1367,6 +1384,7 @@ export const App: React.FC = () => {
                       voiceMicStatus={voiceMicStatus}
                       appInputConnected={appInputConnected}
                       tingEnabled={tingEnabled}
+                      tingNeedsUnlock={tingNeedsUnlock}
                       onToggleTing={handleToggleTing}
                       onUndoCard={() => {
                         const targetRoom = currentRoomIdRef.current || currentRoomId;
