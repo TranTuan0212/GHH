@@ -1,3 +1,17 @@
+## [2026-12-16] Sửa Lỗi Bấm "Hẹn Slow" Bị Đen Màn Hình Trên Web Server 1 (`LivePlayer.tsx`)
+- **Triệu chứng & Nguyên nhân gốc (đối chiếu trực tiếp `git diff 0579b5a~1..HEAD`)**:
+  1. **`jumpToLive()` tính sai `behindEdge`**: Dòng `rv.currentTime = hlsLiveEdgeRef.current - 1.2` chạy TRƯỚC dòng `behindEdge = hlsLiveEdgeRef.current - rv.currentTime` (= `1.2`, luôn `<= 3.5`), khiến `hls.startLoad(-1)` không bao giờ chạy sau ván hẹn đầu → mất buffer HLS cho các lần bấm Hẹn tiếp theo.
+  2. **Pre-seek ngầm khi `replayVideoRef` đang `invisible` (`visibility: hidden`) + bỏ qua seek khi mở Slow**: Chrome/Edge Windows không dựng frame GPU cho `<video>` đang `visibility: hidden` + `paused`; đến khi tự bật Slow thì `Math.abs(video.currentTime - safeTime) > 0.08` bằng `false` nên bỏ qua `video.currentTime = safeTime` → màn hình đen.
+  3. **Gọi lặp `hls.startLoad(targetTime - 1.5)` ở `0s / 1.2s / 2.7s / 3.0s`**: Trong `hls.js 1.5.8`, `startLoad(pos)` luôn gọi `stopLoad()` hủy ngang segment `.ts` đang tải + `resetTransmuxer()`, làm hụt buffer đúng lúc cần phát.
+  4. **`switchToSlowAtTime()` không kẹp `safeTime` vào dải `video.buffered`**: Seek thẳng ra ngoài mép buffer thực tế hoặc vào lỗ hổng buffer → đen màn hình.
+- **Thay đổi ([LivePlayer.tsx](file:///e:/iosapp/web/src/components/LivePlayer.tsx))**:
+  1. `jumpToLive()`: Đo `behindEdge` từ `rv.buffered.end(...)` thực tế trước khi dời `rv.currentTime`; gọi `hls.startLoad(-1)` khi `bufEnd === 0 || behindEdge > 2.5`.
+  2. Gỡ `invisible` (`visibility: hidden`) khỏi `<video ref={replayVideoRef}>` (chỉ giữ `opacity-0 z-0 pointer-events-none`) và gỡ hoàn toàn pre-seek ngầm lúc đang ẩn.
+  3. Gỡ vòng lặp `hls.startLoad(targetTime - 1.5)` trong `toggleScheduledSlow` & `setInterval` (chỉ gọi `startLoad(-1)` khi buffer thực sự trống/tụt `> 2.5s`, tối đa 1 lần).
+  4. Thêm `clampTimeToBuffered()` trong `switchToSlowAtTime()` để kẹp `safeTime` vào đúng dải `video.buffered` có thật, luôn gán `video.currentTime = safeTime` khi mở Slow, đặt `pendingPlayAfterSeekRef.current = true` nếu `readyState < 2`, và tự kích hoạt nhanh như cũ (`0.4s` khi có đệm / `1.1s` khi tới mốc / `1.8s` khi đã có buffer).
+- **KHÔNG ĐƯỢC làm lại**: Không gắn `invisible` (`visibility: hidden`) lên `replayVideoRef`; không pre-seek `replayVideoRef` khi đang ẩn rồi bỏ qua `video.currentTime = safeTime` lúc mở Slow; không gọi lặp `hls.startLoad(pos)` định kỳ khi đang chờ hẹn; không tính `behindEdge` từ `rv.currentTime` sau khi đã gán `rv.currentTime`.
+- **Kiểm chứng**: `npm run build` (`tsc && vite build`) PASS 0 lỗi (`dist/assets/index-BQ3Hfm52.js`, `dist/assets/index-DHDXFMNK.css`).
+
 ## [2026-12-15] Sửa Lỗi Nút Ting Không Hiện & Không Kêu Tiếng Ting Trên iPad Safari (Web Server 1)
 - **Triệu chứng & Nguyên nhân gốc**:
   1. **Không thấy nút Ting trên iPad**: Trước đó nút `Ting` chỉ đặt trong `LiveTop3Overlay variant="bar"` (bị ẩn hoàn toàn khi bật Fullscreen qua `{!isVideoFullscreen && ...}`) và `variant="floating"` (chỉ hiện sau khi ván kết thúc có `roundResult` với `top3.length > 0`). Thanh điều khiển chính của [LivePlayer.tsx](file:///e:/iosapp/web/src/components/LivePlayer.tsx) không có nút Ting dù đã nhận props `tingEnabled`/`onToggleTing`.
